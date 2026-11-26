@@ -6,8 +6,8 @@ Beautiful, up close and from afar, nature-shaped terrain for Bevy.
 
 Forked from [bevy-clipmap](https://github.com/kirillsurkov/bevy-clipmap) by
 Kirill Surkov — thanks! The fork has diverged heavily (texture-clipmap shading,
-procedural splat, height fog, toroidal looping, editable-terrain API) and lives
-on under a new name.
+procedural splat, height fog, baked lighting, a standalone-VR shading path,
+toroidal looping, editable-terrain API) and lives on under a new name.
 
 ![Screenshot](screenshot.png)
 
@@ -19,14 +19,31 @@ This is an adaptive LOD technique that allows us to render huge worlds for cheap
 
 ### Features
 
-- **Geometry clipmap terrain** — adaptive LOD for huge worlds.
+- **Geometry clipmap terrain** — adaptive LOD for huge worlds. On a looping
+  power-of-two heightmap the rings read a point-sampled mip chain
+  (`TerrainHeightMips`), so far rings stay in the texture cache.
 - **Procedural multi-layer material** — splat blending placed by slope, height
-  and cavity bands, with height blending and hex tiling.
+  and cavity bands and by up to four painted mask channels (`TerrainMasks`),
+  which can also tint the albedo; height blending and hex tiling. Edit a
+  `Clipmap`'s layers, textures or near detail at runtime and the terrain
+  follows, so materials can be tuned live.
 - **Texture-clipmap shading** — the splat composited into levels that follow
   the camera, only where it moves, plus a near-range detail overlay.
+- **Two shading paths** (`TerrainShading`, switchable live) — `Full` PBR with
+  the near detail, baked and clustered lights (including rect lights under
+  Bevy's `area_light_luts` feature), and `Simple` for standalone VR: the
+  clipmap's albedo under baked light and the sun, with shadow and fog. Each is
+  its own pipeline, so `Simple` doesn't pay for the full shader on a tiled GPU.
 - **Terrain sun shadow** — a baked shadow-ceiling field, height-correct for the
   ground and for your own meshes.
-- **Height fog**, one inline path (flatscreen + standalone VR).
+- **Baked lighting** — hand the terrain your own baker's sky, bounce and sun
+  visibility (`TerrainBakedLight`) and it replaces the realtime terms. The
+  crate doesn't bake it.
+- **Holes** — primitive shapes (`HoleShape`) cut out of the terrain in the
+  vertex shader, with no `discard`, so early-Z survives on tiled GPUs. Visual
+  only: cut the same shapes from your collider.
+- **Height fog** — mist and haze in two layers, glowing toward the sun, with
+  the terrain's shadow in it. One inline path for flatscreen and standalone VR.
 - **Toroidal looping** — optionally tile the heightmap for seamless infinite terrain.
 - **Editable-terrain API** (`editing` feature) — a `RebakeRequested` re-bake
   trigger and the CPU `Heightfield` query, the hooks the terrain editor builds on.
@@ -103,12 +120,33 @@ terrain (world footprint is unchanged).
 
 ## Height fog
 
-Analytic exponential height fog, per pixel in the terrain's shader, with no pass of
-its own, so it's the same on flatscreen and standalone VR and leaves MSAA free. Set
-the `TerrainFog` resource for its look. To fog your own materials, import
-`bevy_wilderness::fog_functions`, keep a `HeightFogParams` uniform on `InlineFog`, and
-call `apply_height_fog` before tonemapping. Fog colour is in cd/m², so the camera's
-exposure applies to it like any other light.
+Analytic height fog, per pixel in the terrain's shader, with no pass of its own, so
+it's the same on flatscreen and standalone VR and leaves MSAA free. Set the
+`TerrainFog` resource (a `HeightFog`) for its look:
+
+- **Two layers.** Mist (`density`, `falloff`) thins with altitude and pools in
+  valleys; haze (`molecule_density`) gives distance at every altitude, fading far
+  terrain into `haze_color`, the sky's horizon.
+- **Sun glow.** Sunlight (`sun_color`, `sun_direction`) scatters mostly onward
+  (Henyey-Greenstein, `sun_forward`), so the fog brightens toward the sun.
+- **Physical units.** Colours are in cd/m² and sunlight in lux, so the camera's
+  exposure applies to the fog like any other light.
+
+**The terrain's shadow in the fog.** With `HeightFog::shadow` set to a
+`FogShadowSize`, the sun shadow field is marched once a frame into a world-aligned
+3D volume around the viewer (`FogShadowViewer`, or else the last active 3D camera).
+Mist in a shaded valley loses the sun, and ridges cut dark shafts into the haze.
+Turning the view costs nothing and both eyes of a headset share the volume; it's
+refilled only when the viewer moves or the fog changes. With `shadow: None` the fog
+is shaded as a whole on the CPU instead (`EyeSunlight`, `MistSunlight`,
+`HeightFog::seen_from`), which is free on the GPU but can't show a shaft across lit
+air.
+
+**Fog your own materials.** Import `bevy_wilderness::fog_functions`, keep a
+`HeightFogParams` uniform copied from `InlineFog`, and call `apply_height_fog`
+before tonemapping. For the shadow too, bind `FogShadowVolume::image` as a 3D
+texture with its own sampler, and follow the handle: it's replaced when the
+volume's size changes.
 
 ## Compatible Bevy versions
 
