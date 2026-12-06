@@ -633,6 +633,7 @@ fn setup(
         max: HEIGHT_MAX,
         wireframe: false,
         looping: true,
+        surround: None,
         // The editor creates and assigns the mask overlay texture, drives
         // clay mode from re-bake staleness, and floats the stamp
         // preview.

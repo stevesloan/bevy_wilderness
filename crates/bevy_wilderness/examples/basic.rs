@@ -324,6 +324,7 @@ fn setup(
         max: 1312.5,
         wireframe: false,
         looping: true,
+        surround: None,
         // The editor assigns these when embedding; unused in the plain example.
         #[cfg(feature = "editing")]
         edit_overlay: None,

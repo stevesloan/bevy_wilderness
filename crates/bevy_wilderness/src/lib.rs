@@ -22,7 +22,7 @@ mod vt_render;
 
 pub use baked_light::{BakedLightRegion, MAX_BAKED_LIGHT_REGIONS, TerrainBakedLight};
 pub use clipmap::{
-    CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, TerrainLayer, TerrainMasks,
+    CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, TerrainLayer, TerrainMasks, TerrainSurround,
 };
 #[cfg(feature = "editing")]
 pub use clipmap::{ClipmapStamp, RebakeRequested};

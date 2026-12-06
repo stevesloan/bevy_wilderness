@@ -180,6 +180,13 @@ pub(crate) struct CompositeTerrain {
     pub(crate) looping: u32,
     /// 0 = the mask binding holds a stand-in; mask reads are 0.
     pub(crate) has_masks: u32,
+    /// 1 = a surround lies past the heightmap; the fields below describe it,
+    /// as [`SurroundParams`](crate::material::SurroundParams) does.
+    pub(crate) has_surround: u32,
+    pub(crate) surround_texel_size: f32,
+    pub(crate) surround_blend: f32,
+    pub(crate) surround_center: Vec2,
+    pub(crate) surround_minmax: Vec2,
 }
 
 /// The light a lit composite (`TerrainShading::Simple`) shades each texel with.
@@ -206,6 +213,8 @@ pub(crate) struct VtSources {
     /// The clipmap's masks, or the heightmap standing in when it has none (the
     /// binding can't be empty; no layer reads it then).
     pub(crate) masks: AssetId<Image>,
+    /// The clipmap's surround, or the heightmap standing in likewise.
+    pub(crate) surround: AssetId<Image>,
     pub(crate) vt_albedo: AssetId<Image>,
     pub(crate) vt_normal: AssetId<Image>,
     /// A lit composite's shadow field and baked light atlas. The field stands
@@ -589,7 +598,18 @@ pub(crate) fn update_vt(
         let Some(heightmap) = images.get(&clipmap.heightmap) else {
             continue;
         };
-        let world_size = clipmap.texel_size * heightmap.width() as f32;
+        let surround = clipmap.surround.as_ref().filter(|_| !clipmap.looping);
+        // The clipmap shades everything the rings draw: with a surround, that
+        // is the surround's extent, and the whole-world level covers it.
+        let world_size = match surround {
+            Some(surround) => {
+                let Some(image) = images.get(&surround.heightmap) else {
+                    continue;
+                };
+                surround.world_size(image.size())
+            }
+            None => clipmap.texel_size * heightmap.width() as f32,
+        };
         // Simple shading reads the light from the clipmap, composited per texel
         // as the target moves, instead of working it out per pixel.
         let light = match shadow {
@@ -638,6 +658,7 @@ pub(crate) fn update_vt(
             normal_array: clipmap.normal_array.id(),
             orm_array: clipmap.orm_array.id(),
             masks: clipmap.masks.as_ref().map_or(clipmap.heightmap.id(), |m| m.image.id()),
+            surround: surround.map_or(clipmap.heightmap.id(), |surround| surround.heightmap.id()),
             vt_albedo: vt.albedo.id(),
             vt_normal: vt.normal.id(),
             sun_shadow: light.map_or(AssetId::default(), |(shadow, _)| shadow.field.id()),
@@ -652,6 +673,11 @@ pub(crate) fn update_vt(
             texel_size: clipmap.texel_size,
             looping: clipmap.looping as u32,
             has_masks: clipmap.masks.is_some() as u32,
+            has_surround: surround.is_some() as u32,
+            surround_texel_size: surround.map_or(0.0, |surround| surround.texel_size),
+            surround_blend: surround.map_or(0.0, |surround| surround.blend.max(1e-3)),
+            surround_center: surround.map_or(Vec2::ZERO, |surround| surround.center),
+            surround_minmax: surround.map_or(Vec2::ZERO, |surround| Vec2::new(surround.min, surround.max)),
         };
         let params = TerrainParams::from_clipmap(clipmap);
         let light = light.map(|(_, light)| light);

@@ -64,7 +64,8 @@ material.
 
 - Geometry: `half_width`, `levels`, `base_scale` (level-0 cell size, m),
   `texel_size` (heightmap m/texel), `target` (entity the rings follow),
-  `min`/`max` (the R16 encode range in meters), `looping`, `holes`, `wireframe`.
+  `min`/`max` (the R16 encode range in meters), `looping`, `holes`, `wireframe`,
+  `surround` (a `TerrainSurround`: coarser ground past a finite heightmap, §4).
 - Textures: `heightmap` (R16Unorm, or a 16-bit PNG — see §9), and the layer
   arrays `albedo_array` (alpha = height, used for height blending),
   `normal_array` (OpenGL convention), `orm_array` (occlusion, roughness,
@@ -127,6 +128,17 @@ four `textureLoad`s (`height_bilinear`) → `min + h · (max − min)`.
 
 - **Finite terrain** clamps the UV; vertices past the heightmap coverage drop
   to `min` so the coarse rings don't render a wall at the edge.
+- **A surround** (`Clipmap::surround`, finite terrain only) carries the ground
+  on past the heightmap: a second, coarser R16 heightmap over a much wider
+  area, with its own encode range and a world position. Every height read
+  goes through one function (`base_height_at` / `ring_height_at`, and
+  `terrain_height` in the composite): the heightmap inside, the surround
+  outside, eased from one to the other across `blend` metres inside the
+  heightmap's edge (`detail_weight`), so they meet with no step. The texture
+  clipmap's whole-world level then covers the surround, so its ground is
+  splatted by the same rules. The shadow field, masks and baked light still
+  stop at the heightmap, and so does a collider built from it: keep play out
+  of the blend band.
 - **Looping terrain** wraps texel indices toroidally (flags bit 3); the
   heightmap tiles infinitely with no seam.
 - **Holes** (`WILDERNESS_HOLES`, vertex stage only): a vertex inside a hole
@@ -159,6 +171,7 @@ one solid + one wireframe instance per clipmap, shared by all rings.
 | 109 | `minmax` |
 | 110 | `DevParams`: `SunShadowParams`, baked-light regions, debug view, stamp transform, `HoleBuffer` (48 × vec4), `hole_count`, ring half-width, `VtParams` (each level's visible rect, texel size, coverage, fade band) |
 | 111 | `flags` (u32, below) |
+| 112 | the surround's heightmap (`textureLoad`, no sampler), or the heightmap standing in; its placement rides in `DevParams` |
 | 114 | inline `HeightFogParams` |
 | 115 / 116 | `editing`: edit overlay, stamp heightfield |
 | 121 / 122 | clipmap albedo array / sampler (linear, repeat, no mips) |
@@ -169,13 +182,13 @@ one solid + one wireframe instance per clipmap, shared by all rings.
 | 133 | `TerrainBakedLight` atlas, sampled with 122; its regions ride in `DevParams` |
 
 `flags`: bit 0 wireframe · 1 unused · 2 single-layer detail ·
-3 looping · 4 clay · 5 stamp preview · 6 stamp mask-weighted.
+3 looping · 4 clay · 5 stamp preview · 6 stamp mask-weighted · 7 surround.
 
 > ⚠️ **Binding ceiling.** The material sits at the per-stage limit for uniform
 > buffers and near the ~16 sampled-texture limit of mobile GPUs. Adding uniform
 > bindings once broke the pipeline **silently** (terrain simply vanished). New
 > scalars go into `flags` or grow `DevParams`; new textures share samplers.
-> Bindings 112/113 are deliberately free headroom.
+> Binding 113 is deliberately free headroom.
 
 **Shader defs pushed in `GridMaterial::specialize`:**
 - `WILDERNESS_SHADE` — every pipeline that shades (forward, deferred g-buffer).
@@ -464,7 +477,8 @@ level steps, which a lower `vt_texels_per_frame` spreads across frames.
 - **CPU ↔ GPU twins must stay identical:** `HoleBuffer::pack` ↔ the shader
   unpack; `DevParams` and `VtParams` ↔ the WGSL structs (field for field);
   `TerrainParams`, `CompositeTerrain`, `CompositeDraw` ↔ `vt_composite.wesl`;
-  `Heightfield` ↔ `terrain_height`; the stamp preview ↔ the editor's commit;
+  `Heightfield` ↔ `terrain_height`; the surround's height and blend in
+  `terrain.wesl` ↔ `vt_composite.wesl`; the stamp preview ↔ the editor's commit;
   the clipmap's slot mapping (`k + size/2`, mod size) ↔ `xz / coverage + 0.5`.
 - **A level's visible rect narrows before its texels are overwritten**, in the
   same frame the requests are queued, and requests travel by extraction (§6.2).
@@ -531,6 +545,10 @@ The game's ordering of this work, and why, lives in its own plan (Totem's
   shipping build shows an unshaded surface until the clipmap is ready.
 - **Edge coverage on finite terrain:** fade shading past the heightmap, where
   the geometry already drops.
+- **Surround:** its far rings alias (the rings' own prefiltering, above); the
+  shadow field doesn't reach it, so it neither takes nor casts terrain shadow;
+  `Heightfield` doesn't read it; it is read at spawn, not live. Its cost on a
+  standalone headset is unmeasured.
 - **Checks:** grid AABBs when `base_scale ≠ 1`; `Heightfield` wrapping on
   looping terrain.
 

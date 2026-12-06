@@ -22,8 +22,8 @@ use crate::material::GridMaterial;
 /// memory, and a rebuild and upload of the whole chain whenever the heightmap
 /// changes, so leave it off while editing.
 ///
-/// Only takes effect on a looping clipmap whose `base_scale` is a power-of-two
-/// multiple of its `texel_size`, over a power-of-two `R16Unorm` heightmap with
+/// Only takes effect on a clipmap that loops or has a surround, whose
+/// `base_scale` is a power-of-two multiple of its `texel_size`, over a power-of-two `R16Unorm` heightmap with
 /// CPU-resident data: there every ring vertex lands exactly on a texel of its
 /// level. Anything else keeps reading the heightmap itself.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,7 +39,9 @@ pub(crate) struct HeightMips {
 fn rings_land_on_texels(clipmap: &Clipmap) -> bool {
     let ratio = clipmap.base_scale / clipmap.texel_size;
     let whole = ratio.round();
-    clipmap.looping
+    // A finite terrain's last vertex lands one texel past its heightmap. With
+    // a surround that vertex takes the surround's height instead.
+    (clipmap.looping || clipmap.surround.is_some())
         && whole >= 1.0
         && (ratio - whole).abs() < 1e-6
         && (whole as u32).is_power_of_two()

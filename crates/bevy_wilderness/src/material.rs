@@ -79,6 +79,19 @@ pub(crate) struct DevParams {
     pub(crate) ring_half_cells: f32,
     /// The texture clipmap's levels, kept current by `vt::update_vt`.
     pub(crate) vt: crate::vt::VtParams,
+    /// The clipmap's [`TerrainSurround`](crate::TerrainSurround); read only
+    /// under `FLAG_SURROUND`.
+    pub(crate) surround: SurroundParams,
+}
+
+/// Where a [`TerrainSurround`](crate::TerrainSurround) lies and how its
+/// texels decode. Matches `Surround` in `terrain.wesl`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, Reflect)]
+pub(crate) struct SurroundParams {
+    pub(crate) center: Vec2,
+    pub(crate) minmax: Vec2,
+    pub(crate) texel_size: f32,
+    pub(crate) blend: f32,
 }
 
 impl Default for DevParams {
@@ -95,6 +108,7 @@ impl Default for DevParams {
             hole_count: 0,
             ring_half_cells: 128.0,
             vt: crate::vt::VtParams::default(),
+            surround: SurroundParams::default(),
         }
     }
 }
@@ -166,6 +180,11 @@ pub(crate) struct GridMaterial {
     #[texture(102)]
     #[sampler(103)]
     pub(crate) heightmap: Handle<Image>,
+    /// [`TerrainSurround::heightmap`](crate::TerrainSurround::heightmap), or
+    /// the heightmap standing in. Read with `textureLoad`, so it needs no
+    /// sampler.
+    #[texture(112)]
+    pub(crate) surround: Handle<Image>,
     // The texture clipmap's arrays, the shadow field and the baked light share
     // the clipmap's sampler (122): linear, repeating.
     #[texture(121, dimension = "2d_array")]
@@ -243,6 +262,9 @@ impl GridMaterial {
     /// `flags` bit1: `heightmap` is a point-sampled mip chain and every ring
     /// vertex lands on a texel of its level. Kept by `sync_height_source`.
     pub(crate) const FLAG_HEIGHT_MIPS: u32 = 1 << 1;
+    /// `flags` bit7: a surround lies past the heightmap, described by
+    /// `DevParams::surround`.
+    pub(crate) const FLAG_SURROUND: u32 = 1 << 7;
     /// `flags` bit4: clay display mode — grey + screen-derivative
     /// normals instead of the baked RVT. Kept in sync by `sync_clay_flag`.
     #[cfg(feature = "editing")]

@@ -225,6 +225,10 @@ pub struct Clipmap {
     /// Tile the heightmap toroidally so the terrain repeats
     pub looping: bool,
 
+    /// Coarser ground past the heightmap's edge, out to the horizon. Read at
+    /// spawn. Without one, a finite terrain ends at its heightmap.
+    pub surround: Option<TerrainSurround>,
+
     /// Holes cut out of the terrain (world XZ), at most
     /// [`MAX_HOLES`](crate::MAX_HOLES). Visual only — a host cuts the same
     /// shapes from its collider. Mutate any time; the materials follow.
@@ -289,6 +293,54 @@ impl ClipmapGrid {
     }
 }
 
+/// Ground past a [`Clipmap`]'s heightmap: a second, coarser heightmap covering
+/// a much wider area, which the far rings and the texture clipmap's coarse
+/// levels read where the heightmap stops. The terrain must not be
+/// [`looping`](Clipmap::looping).
+///
+/// The two meet at the heightmap's edge: across [`blend`](Self::blend) inside
+/// it the surface eases from the heightmap's heights to the surround's, so a
+/// collider built from the heightmap alone disagrees with the drawn ground in
+/// that band. Keep play out of it.
+///
+/// Only the ground's shape and materials carry on into the surround. The sun
+/// shadow field, masks and baked light stop at the heightmap.
+#[derive(Clone, Debug)]
+pub struct TerrainSurround {
+    /// `R16Unorm` (or a 16-bit PNG), read like the clipmap's heightmap: texel
+    /// `i` sits `i` texels from the image's corner.
+    pub heightmap: Handle<Image>,
+    /// Metres per texel.
+    pub texel_size: f32,
+    /// The heights its black and white stand for, metres. Its own range, as
+    /// the wider area usually runs lower and higher than the heightmap.
+    pub min: f32,
+    pub max: f32,
+    /// World XZ of its middle. The heightmap stays centred on the origin, so
+    /// this places the heightmap within the surround.
+    pub center: Vec2,
+    /// Width of the band inside the heightmap's edge where the surface eases
+    /// to the surround, metres.
+    pub blend: f32,
+}
+
+impl TerrainSurround {
+    pub(crate) fn params(&self) -> crate::material::SurroundParams {
+        crate::material::SurroundParams {
+            center: self.center,
+            minmax: Vec2::new(self.min, self.max),
+            texel_size: self.texel_size,
+            blend: self.blend.max(1e-3),
+        }
+    }
+
+    /// Side of the origin-centred square that holds the whole surround, metres.
+    pub(crate) fn world_size(&self, texels: UVec2) -> f32 {
+        let half = 0.5 * self.texel_size * texels.max_element() as f32;
+        2.0 * (self.center.abs().max_element() + half)
+    }
+}
+
 /// The clipmap's terrain material, solid + wireframe. Identical across all LOD
 /// levels (nothing per-level survives in `GridMaterial`), so it's built once per
 /// clipmap and shared by every grid, not rebuilt per level.
@@ -342,13 +394,16 @@ fn retag_r16uint(image: &mut Image) -> bool {
 /// the same PNG through a standard image decoder).
 pub(crate) fn retag_png_heightmaps(mut images: ResMut<Assets<Image>>, clipmaps: Query<&Clipmap>) {
     for clipmap in &clipmaps {
-        // `get_mut` only on a mismatch — it marks the asset modified, which
-        // would re-upload every heightmap every frame otherwise.
-        let needs_retag = images
-            .get(&clipmap.heightmap)
-            .is_some_and(|image| image.texture_descriptor.format == TextureFormat::R16Uint);
-        if needs_retag && let Some(mut image) = images.get_mut(&clipmap.heightmap) {
-            retag_r16uint(&mut image);
+        let surround = clipmap.surround.as_ref().map(|surround| &surround.heightmap);
+        for heightmap in std::iter::once(&clipmap.heightmap).chain(surround) {
+            // `get_mut` only on a mismatch — it marks the asset modified, which
+            // would re-upload every heightmap every frame otherwise.
+            let needs_retag = images
+                .get(heightmap)
+                .is_some_and(|image| image.texture_descriptor.format == TextureFormat::R16Uint);
+            if needs_retag && let Some(mut image) = images.get_mut(heightmap) {
+                retag_r16uint(&mut image);
+            }
         }
     }
 }
@@ -403,10 +458,15 @@ pub(crate) fn init_clipmaps(
             ))
         });
 
+        if clipmap.looping && clipmap.surround.is_some() {
+            warn!("a looping clipmap has no edge for a surround to carry on from; ignoring the surround");
+        }
+        let surround = clipmap.surround.as_ref().filter(|_| !clipmap.looping);
         // Quality bits packed into `flags` alongside the per-material wireframe bit
         // (bit2 = single-layer detail, bit3 = looping).
-        let quality_bits =
-            ((quality.detail_layers <= 1) as u32) << 2 | (clipmap.looping as u32) << 3;
+        let quality_bits = ((quality.detail_layers <= 1) as u32) << 2
+            | (clipmap.looping as u32) << 3
+            | if surround.is_some() { GridMaterial::FLAG_SURROUND } else { 0 };
         // One material per clipmap, shared by every LOD grid (identical across
         // levels). `wireframe` is the only per-material variant.
         let mut make_material = |wireframe: u32| {
@@ -414,6 +474,9 @@ pub(crate) fn init_clipmaps(
                 base: StandardMaterial::default(),
                 extension: GridMaterial {
                     heightmap: clipmap.heightmap.clone(),
+                    // The heightmap stands in while there's no surround: the
+                    // binding can't be empty, and nothing reads it then.
+                    surround: surround.map_or(&clipmap.heightmap, |surround| &surround.heightmap).clone(),
                     vt_albedo: vt.albedo.clone(),
                     vt_normal: vt.normal.clone(),
                     sun_shadow_field: rvt_sun_shadow.clone(),
@@ -425,6 +488,7 @@ pub(crate) fn init_clipmaps(
                             holes,
                             hole_count,
                             ring_half_cells: clipmap.half_width as f32,
+                            surround: surround.map(TerrainSurround::params).unwrap_or_default(),
                             ..DevParams::default()
                         }
                     },

@@ -19,6 +19,8 @@
 @group(0) @binding(7) var<uniform> params: TerrainParams;
 @group(0) @binding(8) var<uniform> terrain: CompositeTerrain;
 @group(0) @binding(9) var mask_texture: texture_2d<f32>;
+// The surround's heights, or the heightmap standing in when there's none.
+@group(0) @binding(10) var surround_texture: texture_2d<f32>;
 @group(1) @binding(0) var<uniform> draw: CompositeDraw;
 
 // `VT_LIT` (`TerrainShading::Simple`): the texel is written lit, as the main
@@ -91,6 +93,13 @@ struct CompositeTerrain {
     looping: u32,
     // 0 = no masks: the mask binding holds a stand-in, and reads are 0.
     has_masks: u32,
+    // 1 = a surround lies past the heightmap; the fields below describe it,
+    // as `Surround` in `terrain.wesl`.
+    has_surround: u32,
+    surround_texel_size: f32,
+    surround_blend: f32,
+    surround_center: vec2<f32>,
+    surround_minmax: vec2<f32>,
 }
 
 // Matches `CompositeDraw` in `vt/render.rs`.
@@ -150,6 +159,15 @@ fn height_bilinear(uv: vec2<f32>) -> f32 {
 // The masks cover the heightmap's extent at their own resolution. Read with
 // textureLoad, so by hand: bilinear, wrapping on looping terrain.
 fn mask_at(world_xz: vec2<f32>) -> vec4<f32> {
+    // The masks stop at the heightmap's edge, fading with it into a surround.
+    let weight = detail_weight(world_xz);
+    if weight <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    return mask_bilinear(world_xz) * weight;
+}
+
+fn mask_bilinear(world_xz: vec2<f32>) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(mask_texture));
     let pos = heightmap_uv(world_xz) * vec2<f32>(size) - 0.5;
     let p0 = vec2<i32>(floor(pos));
@@ -169,9 +187,49 @@ fn load_mask_texel(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     return textureLoad(mask_texture, idx, 0);
 }
 
+// Matches `surround_height_at` in `terrain.wesl`.
+fn surround_height(world_xz: vec2<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(surround_texture));
+    let pos = (world_xz - terrain.surround_center) / terrain.surround_texel_size + 0.5 * vec2<f32>(size);
+    let p0 = vec2<i32>(floor(pos));
+    let f = pos - floor(pos);
+    let top = size - 1;
+    let h00 = textureLoad(surround_texture, clamp(p0, vec2(0), top), 0).r;
+    let h10 = textureLoad(surround_texture, clamp(p0 + vec2(1, 0), vec2(0), top), 0).r;
+    let h01 = textureLoad(surround_texture, clamp(p0 + vec2(0, 1), vec2(0), top), 0).r;
+    let h11 = textureLoad(surround_texture, clamp(p0 + vec2(1, 1), vec2(0), top), 0).r;
+    let h = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+    return h * (terrain.surround_minmax.y - terrain.surround_minmax.x) + terrain.surround_minmax.x;
+}
+
+// Matches `detail_weight` in `terrain.wesl`.
+fn detail_weight(world_xz: vec2<f32>) -> f32 {
+    if terrain.has_surround == 0u {
+        return 1.0;
+    }
+    let half = 0.5 * terrain.texel_size * vec2<f32>(textureDimensions(heightmap_texture));
+    let inside = half - abs(world_xz);
+    return smoothstep(0.0, 1.0, min(inside.x, inside.y) / terrain.surround_blend);
+}
+
+// Matches `base_height_at` in `terrain.wesl`.
 fn terrain_height(world_xz: vec2<f32>) -> f32 {
+    let weight = detail_weight(world_xz);
+    if weight <= 0.0 {
+        return surround_height(world_xz);
+    }
     let h = height_bilinear(heightmap_uv(world_xz));
-    return h * (terrain.minmax.y - terrain.minmax.x) + terrain.minmax.x;
+    let detail = h * (terrain.minmax.y - terrain.minmax.x) + terrain.minmax.x;
+    if weight >= 1.0 {
+        return detail;
+    }
+    return mix(surround_height(world_xz), detail, weight);
+}
+
+// The spacing of the heights behind `world_xz`, metres: the heightmap's
+// texel, or the surround's past it.
+fn height_texel_at(world_xz: vec2<f32>) -> f32 {
+    return mix(terrain.surround_texel_size, terrain.texel_size, detail_weight(world_xz));
 }
 
 // Central differences across `step` metres. A coarse level passes its own texel
@@ -453,8 +511,14 @@ fn lit_texel(xz: vec2<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     let params = light.sun_shadow;
     if params.valid > 0.5 {
         let uv = xz * params.inv_world_size + 0.5;
-        if terrain.looping != 0u || (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
+        if terrain.looping != 0u {
             visible = ground_sun_visibility_at(sun_shadow_field, light_sampler, params, uv, 2.0 * MIN_PENUMBRA);
+        } else if all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)) {
+            // The sampler repeats, so keep the read on texel centres at the
+            // edges, or it blends in the far edge's shadow.
+            let half_texel = 0.5 / vec2<f32>(textureDimensions(sun_shadow_field));
+            let inside = clamp(uv, half_texel, 1.0 - half_texel);
+            visible = ground_sun_visibility_at(sun_shadow_field, light_sampler, params, inside, 2.0 * MIN_PENUMBRA);
         }
     }
     let count = light.baked.count;
@@ -492,7 +556,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> CompositeOutput {
     let world_xz = draw.origin + position.xy * draw.texel;
     let height = terrain_height(world_xz);
     let cavity = cavity_at(world_xz, height);
-    let normal = geo_normal(world_xz, max(draw.texel, terrain.texel_size));
+    let normal = geo_normal(world_xz, max(draw.texel, height_texel_at(world_xz)));
     // Derivatives in uniform control flow, for the layer samples' mip selection.
     let p = vec3<f32>(world_xz.x, height, world_xz.y);
     let splat = splat_terrain(p, dpdx(p), dpdy(p), normal, cavity);

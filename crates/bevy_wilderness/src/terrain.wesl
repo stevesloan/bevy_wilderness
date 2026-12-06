@@ -52,8 +52,12 @@ import bevy_pbr::deferred::functions::deferred_output;
 @group(constants::MATERIAL_BIND_GROUP) @binding(109) var<uniform> minmax: vec2<f32>;
 // Packed flags (this material is at the bind-group binding limit, so quality
 // knobs ride here instead of new uniforms): bit0 = wireframe, bit1 = ring-level
-// height reads (`ring_height_at`), bit2 = single-layer detail, bit3 = looping.
+// height reads (`ring_height_at`), bit2 = single-layer detail, bit3 = looping,
+// bit7 = a surround lies past the heightmap (`dev.surround`).
 @group(constants::MATERIAL_BIND_GROUP) @binding(111) var<uniform> flags: u32;
+// The surround's heights (`Clipmap::surround`): read with textureLoad, so no
+// sampler. A stand-in while there's none, never read then.
+@group(constants::MATERIAL_BIND_GROUP) @binding(112) var surround_texture: texture_2d<f32>;
 // The texture clipmap (`vt.rs`): one layer per level, finest first, the last
 // covering the whole world. Albedo + cavity; octahedral normal + roughness +
 // packed material ids.
@@ -106,6 +110,18 @@ struct DevParams {
     // from its center. Drives the geomorph band.
     ring_half_cells: f32,
     vt: VtParams,
+    surround: Surround,
+}
+// Matches `SurroundParams`.
+struct Surround {
+    // World XZ of the surround's middle.
+    center: vec2<f32>,
+    // Its R16 encode range, metres.
+    minmax: vec2<f32>,
+    // Metres per texel.
+    texel_size: f32,
+    // Width of the band inside the heightmap's edge that fades to it, metres.
+    blend: f32,
 }
 // Matches `VtLevelGpu`.
 struct VtLevel {
@@ -252,14 +268,50 @@ fn height_bilinear(uv: vec2<f32>, lod: i32) -> f32 {
     return mix(hx0, hx1, f.y);
 }
 
-// Terrain height (world Y) at world `xz` from the heightmap: wrapped when
-// looping, clamped to the coverage otherwise.
+// The surround's height (world Y) at world `xz`, clamped to its coverage. Its
+// texels sit as the heightmap's do: texel `i` at `i` texels from its corner.
+fn surround_height_at(xz: vec2<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(surround_texture));
+    let pos = (xz - dev.surround.center) / dev.surround.texel_size + 0.5 * vec2<f32>(size);
+    let p0 = vec2<i32>(floor(pos));
+    let f = pos - floor(pos);
+    let top = size - 1;
+    let h00 = textureLoad(surround_texture, clamp(p0, vec2(0), top), 0).r;
+    let h10 = textureLoad(surround_texture, clamp(p0 + vec2(1, 0), vec2(0), top), 0).r;
+    let h01 = textureLoad(surround_texture, clamp(p0 + vec2(0, 1), vec2(0), top), 0).r;
+    let h11 = textureLoad(surround_texture, clamp(p0 + vec2(1, 1), vec2(0), top), 0).r;
+    let h = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+    return h * (dev.surround.minmax.y - dev.surround.minmax.x) + dev.surround.minmax.x;
+}
+
+// The heightmap's say in the height at `xz` when a surround lies past it: 1
+// well inside the heightmap, easing to 0 at its edge, so the two meet with no
+// step. Always 1 without a surround.
+fn detail_weight(xz: vec2<f32>) -> f32 {
+    if (flags & 128u) == 0u {
+        return 1.0;
+    }
+    let half = 0.5 * texel_size * vec2<f32>(textureDimensions(heightmap_texture));
+    let inside = half - abs(xz);
+    return smoothstep(0.0, 1.0, min(inside.x, inside.y) / dev.surround.blend);
+}
+
+// Terrain height (world Y) at world `xz`: the heightmap, wrapped when looping
+// and clamped to its coverage otherwise, giving way to the surround at its edge.
 fn base_height_at(xz: vec2<f32>) -> f32 {
+    let weight = detail_weight(xz);
+    if weight <= 0.0 {
+        return surround_height_at(xz);
+    }
     let world_size = texel_size * vec2<f32>(textureDimensions(heightmap_texture));
     let uv = xz / world_size + 0.5;
     let looping = (flags & 8u) != 0u;
     let sample_uv = select(clamp(uv, vec2(0.0), vec2(1.0)), uv, looping);
-    return height_bilinear(sample_uv, 0) * (minmax.y - minmax.x) + minmax.x;
+    let detail = height_bilinear(sample_uv, 0) * (minmax.y - minmax.x) + minmax.x;
+    if weight >= 1.0 {
+        return detail;
+    }
+    return mix(surround_height_at(xz), detail, weight);
 }
 
 // The heightmap mip a ring with cells of `cell` metres reads one texel a vertex
@@ -280,10 +332,18 @@ fn ring_height_at(xz: vec2<f32>, lod: i32) -> f32 {
     if lod < 0 {
         return base_height_at(xz);
     }
+    let weight = detail_weight(xz);
+    if weight <= 0.0 {
+        return surround_height_at(xz);
+    }
     let world_size = texel_size * vec2<f32>(textureDimensions(heightmap_texture));
     let size = vec2<i32>(textureDimensions(heightmap_texture, lod));
     let p = vec2<i32>(round((xz / world_size + 0.5) * vec2<f32>(size)));
-    return load_height_texel(p, size, lod) * (minmax.y - minmax.x) + minmax.x;
+    let detail = load_height_texel(p, size, lod) * (minmax.y - minmax.x) + minmax.x;
+    if weight >= 1.0 {
+        return detail;
+    }
+    return mix(surround_height_at(xz), detail, weight);
 }
 
 // --- Geomorphing ---
@@ -387,9 +447,10 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> VertexOutput {
     // Out past the heightmap coverage the coarse LOD skirt would render as a wall
     // at the edge height. Drop those vertices to the height floor so the stripe
     // stays low and out of sight (the sample above is clamped, not read OOB).
-    // When looping there is no "outside" — the tiled heightmap covers every ring.
+    // When looping there is no "outside" — the tiled heightmap covers every
+    // ring — and with a surround the ground carries on into it.
     let in_coverage = all(height_uv >= vec2(0.0)) && all(height_uv <= vec2(1.0));
-    out.world_position.y = select(minmax.x, world_y, in_coverage || looping);
+    out.world_position.y = select(minmax.x, world_y, in_coverage || looping || (flags & 128u) != 0u);
 
     // Collapse every triangle touching a vertex inside a hole: a NaN clip
     // position is culled before rasterization, so no fragment work and no
@@ -859,10 +920,17 @@ fn ground_sun_visibility(uv: vec2<f32>) -> f32 {
         return 1.0;
     }
     let looping = (flags & 8u) != 0u;
-    if !looping && (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+    if looping {
+        return ground_sun_visibility_at(sun_shadow_field, vt_sampler, sun_shadow_copy(), uv, 2.0 * MIN_PENUMBRA);
+    }
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
         return 1.0;
     }
-    return ground_sun_visibility_at(sun_shadow_field, vt_sampler, sun_shadow_copy(), uv, 2.0 * MIN_PENUMBRA);
+    // The sampler repeats, so keep the read on texel centres at the edges, or
+    // it blends in the far edge's shadow.
+    let half_texel = 0.5 / vec2<f32>(textureDimensions(sun_shadow_field));
+    let inside = clamp(uv, half_texel, 1.0 - half_texel);
+    return ground_sun_visibility_at(sun_shadow_field, vt_sampler, sun_shadow_copy(), inside, 2.0 * MIN_PENUMBRA);
 }
 
 @fragment
