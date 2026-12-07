@@ -8,6 +8,7 @@
 // climbs, on a side projection): every level is prefiltered at its own density.
 
 @if(VT_LIT) import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_visibility_at, MIN_PENUMBRA};
+import bevy_wilderness::surround::{Surround, heightmap_holds, surround_detail_weight, surround_height, surround_read, surround_texel_size};
 
 @group(0) @binding(0) var heightmap_texture: texture_2d<f32>;
 @group(0) @binding(1) var albedo_array: texture_2d_array<f32>;
@@ -19,8 +20,11 @@
 @group(0) @binding(7) var<uniform> params: TerrainParams;
 @group(0) @binding(8) var<uniform> terrain: CompositeTerrain;
 @group(0) @binding(9) var mask_texture: texture_2d<f32>;
-// The surround's heights, or the heightmap standing in when there's none.
-@group(0) @binding(10) var surround_texture: texture_2d<f32>;
+// The surround, a slice per layer: its heights, the sun reaching its ground
+// (r) and its masks. Stand-ins where the clipmap has none.
+@group(0) @binding(10) var surround_texture: texture_2d_array<f32>;
+@group(0) @binding(11) var surround_sun_texture: texture_2d_array<f32>;
+@group(0) @binding(12) var surround_mask_texture: texture_2d_array<f32>;
 @group(1) @binding(0) var<uniform> draw: CompositeDraw;
 
 // `VT_LIT` (`TerrainShading::Simple`): the texel is written lit, as the main
@@ -93,13 +97,13 @@ struct CompositeTerrain {
     looping: u32,
     // 0 = no masks: the mask binding holds a stand-in, and reads are 0.
     has_masks: u32,
-    // 1 = a surround lies past the heightmap; the fields below describe it,
-    // as `Surround` in `terrain.wesl`.
+    // 1 = a surround lies past the heightmap, described by `surround`.
     has_surround: u32,
-    surround_texel_size: f32,
-    surround_blend: f32,
-    surround_center: vec2<f32>,
-    surround_minmax: vec2<f32>,
+    // 0 = that binding holds a stand-in: the surround is in full sun, or has
+    // no masks.
+    has_surround_sun: u32,
+    has_surround_masks: u32,
+    surround: Surround,
 }
 
 // Matches `CompositeDraw` in `vt/render.rs`.
@@ -159,12 +163,18 @@ fn height_bilinear(uv: vec2<f32>) -> f32 {
 // The masks cover the heightmap's extent at their own resolution. Read with
 // textureLoad, so by hand: bilinear, wrapping on looping terrain.
 fn mask_at(world_xz: vec2<f32>) -> vec4<f32> {
-    // The masks stop at the heightmap's edge, fading with it into a surround.
+    // The masks stop at the heightmap's edge, giving way there to the
+    // surround's own.
     let weight = detail_weight(world_xz);
-    if weight <= 0.0 {
-        return vec4<f32>(0.0);
+    var beyond = vec4<f32>(0.0);
+    if weight < 1.0 && terrain.has_surround_masks != 0u {
+        let size = vec2<f32>(textureDimensions(surround_texture));
+        beyond = surround_read(surround_mask_texture, terrain.surround, size, world_xz, 0.5);
     }
-    return mask_bilinear(world_xz) * weight;
+    if weight <= 0.0 {
+        return beyond;
+    }
+    return mix(beyond, mask_bilinear(world_xz), weight);
 }
 
 fn mask_bilinear(world_xz: vec2<f32>) -> vec4<f32> {
@@ -187,49 +197,50 @@ fn load_mask_texel(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     return textureLoad(mask_texture, idx, 0);
 }
 
-// Matches `surround_height_at` in `terrain.wesl`.
-fn surround_height(world_xz: vec2<f32>) -> f32 {
-    let size = vec2<i32>(textureDimensions(surround_texture));
-    let pos = (world_xz - terrain.surround_center) / terrain.surround_texel_size + 0.5 * vec2<f32>(size);
-    let p0 = vec2<i32>(floor(pos));
-    let f = pos - floor(pos);
-    let top = size - 1;
-    let h00 = textureLoad(surround_texture, clamp(p0, vec2(0), top), 0).r;
-    let h10 = textureLoad(surround_texture, clamp(p0 + vec2(1, 0), vec2(0), top), 0).r;
-    let h01 = textureLoad(surround_texture, clamp(p0 + vec2(0, 1), vec2(0), top), 0).r;
-    let h11 = textureLoad(surround_texture, clamp(p0 + vec2(1, 1), vec2(0), top), 0).r;
-    let h = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
-    return h * (terrain.surround_minmax.y - terrain.surround_minmax.x) + terrain.surround_minmax.x;
-}
-
-// Matches `detail_weight` in `terrain.wesl`.
+// The heightmap's say in the ground's masks and sun at `world_xz`.
 fn detail_weight(world_xz: vec2<f32>) -> f32 {
     if terrain.has_surround == 0u {
         return 1.0;
     }
     let half = 0.5 * terrain.texel_size * vec2<f32>(textureDimensions(heightmap_texture));
-    let inside = half - abs(world_xz);
-    return smoothstep(0.0, 1.0, min(inside.x, inside.y) / terrain.surround_blend);
+    return surround_detail_weight(terrain.surround, half, world_xz);
+}
+
+// Whether the heightmap gives the height at `world_xz`, not the surround.
+// Matches `in_heightmap` in `terrain.wesl`.
+fn in_heightmap(world_xz: vec2<f32>) -> bool {
+    if terrain.has_surround == 0u {
+        return true;
+    }
+    let half = 0.5 * terrain.texel_size * vec2<f32>(textureDimensions(heightmap_texture));
+    return heightmap_holds(half, terrain.texel_size, world_xz);
 }
 
 // Matches `base_height_at` in `terrain.wesl`.
 fn terrain_height(world_xz: vec2<f32>) -> f32 {
-    let weight = detail_weight(world_xz);
-    if weight <= 0.0 {
-        return surround_height(world_xz);
+    if !in_heightmap(world_xz) {
+        return surround_height(surround_texture, terrain.surround, world_xz);
     }
     let h = height_bilinear(heightmap_uv(world_xz));
-    let detail = h * (terrain.minmax.y - terrain.minmax.x) + terrain.minmax.x;
-    if weight >= 1.0 {
-        return detail;
-    }
-    return mix(surround_height(world_xz), detail, weight);
+    return h * (terrain.minmax.y - terrain.minmax.x) + terrain.minmax.x;
 }
 
 // The spacing of the heights behind `world_xz`, metres: the heightmap's
 // texel, or the surround's past it.
 fn height_texel_at(world_xz: vec2<f32>) -> f32 {
-    return mix(terrain.surround_texel_size, terrain.texel_size, detail_weight(world_xz));
+    if in_heightmap(world_xz) {
+        return terrain.texel_size;
+    }
+    return surround_texel_size(surround_texture, terrain.surround, world_xz);
+}
+
+// The sun reaching the surround's ground at `world_xz`, 0 to 1.
+fn surround_sun(world_xz: vec2<f32>) -> f32 {
+    if terrain.has_surround_sun == 0u {
+        return 1.0;
+    }
+    let size = vec2<f32>(textureDimensions(surround_texture));
+    return surround_read(surround_sun_texture, terrain.surround, size, world_xz, 0.0).r;
 }
 
 // Central differences across `step` metres. A coarse level passes its own texel
@@ -519,6 +530,8 @@ fn lit_texel(xz: vec2<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
             let half_texel = 0.5 / vec2<f32>(textureDimensions(sun_shadow_field));
             let inside = clamp(uv, half_texel, 1.0 - half_texel);
             visible = ground_sun_visibility_at(sun_shadow_field, light_sampler, params, inside, 2.0 * MIN_PENUMBRA);
+        } else if terrain.has_surround != 0u {
+            visible = surround_sun(xz);
         }
     }
     let count = light.baked.count;
@@ -561,9 +574,15 @@ fn fragment(@builtin(position) position: vec4<f32>) -> CompositeOutput {
     let p = vec3<f32>(world_xz.x, height, world_xz.y);
     let splat = splat_terrain(p, dpdx(p), dpdy(p), normal, cavity);
     var out: CompositeOutput;
-    out.albedo = vec4<f32>(splat.color, cavity);
+    // Alpha is the cavity, and past the heightmap's say the sun on the
+    // surround's ground, which the main pass reads where its field ends.
+    var spare = cavity;
+    if detail_weight(world_xz) < 1.0 {
+        spare = surround_sun(world_xz);
+    }
+    out.albedo = vec4<f32>(splat.color, spare);
     @if(VT_LIT) {
-        out.albedo = vec4<f32>(lit_texel(world_xz, splat.normal, splat.color), cavity);
+        out.albedo = vec4<f32>(lit_texel(world_xz, splat.normal, splat.color), spare);
     }
     out.normal = vec4<f32>(oct_encode(splat.normal), splat.roughness, splat.material_id);
     out.weights = splat.weights;

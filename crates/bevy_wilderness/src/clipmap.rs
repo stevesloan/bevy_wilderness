@@ -293,51 +293,339 @@ impl ClipmapGrid {
     }
 }
 
-/// Ground past a [`Clipmap`]'s heightmap: a second, coarser heightmap covering
-/// a much wider area, which the far rings and the texture clipmap's coarse
-/// levels read where the heightmap stops. The terrain must not be
-/// [`looping`](Clipmap::looping).
+/// Most layers a [`TerrainSurround`] can have.
+pub const MAX_SURROUND_LAYERS: usize = 4;
+
+/// Ground past a [`Clipmap`]'s heightmap, out to the horizon: layers of
+/// coarser heightmap, each covering a wider area than the one inside it. The
+/// far rings and the texture clipmap's coarse levels read them where the
+/// heightmap stops. The terrain must not be [`looping`](Clipmap::looping).
 ///
-/// The two meet at the heightmap's edge: across [`blend`](Self::blend) inside
-/// it the surface eases from the heightmap's heights to the surround's, so a
-/// collider built from the heightmap alone disagrees with the drawn ground in
-/// that band. Keep play out of it.
+/// The heightmap and the surround meet at the heightmap's edge: across
+/// [`blend`](Self::blend) inside it the surface eases from the heightmap's
+/// heights to the surround's, so a collider built from the heightmap alone
+/// disagrees with the drawn ground in that band. Keep play out of it.
 ///
-/// Only the ground's shape and materials carry on into the surround. The sun
-/// shadow field, masks and baked light stop at the heightmap.
+/// The surround's images are read once, when they have all loaded, into
+/// arrays; the images themselves are then dropped from `Assets<Image>`. Load
+/// them with CPU data only (`RenderAssetUsages::MAIN_WORLD`), so they never
+/// reach the GPU twice, and grey ones unexpanded
+/// (`ImageLoaderSettings::expand_grayscale` off), so they stay one channel.
 #[derive(Clone, Debug)]
 pub struct TerrainSurround {
-    /// `R16Unorm` (or a 16-bit PNG), read like the clipmap's heightmap: texel
-    /// `i` sits `i` texels from the image's corner.
-    pub heightmap: Handle<Image>,
-    /// Metres per texel.
-    pub texel_size: f32,
-    /// The heights its black and white stand for, metres. Its own range, as
-    /// the wider area usually runs lower and higher than the heightmap.
+    /// Finest first, at most [`MAX_SURROUND_LAYERS`], every image the same
+    /// size, and each layer inside the next.
+    pub layers: Vec<SurroundLayer>,
+    /// The heights the layers' black and white stand for, metres: one range
+    /// for all of them, apart from the clipmap's.
     pub min: f32,
     pub max: f32,
-    /// World XZ of its middle. The heightmap stays centred on the origin, so
-    /// this places the heightmap within the surround.
-    pub center: Vec2,
-    /// Width of the band inside the heightmap's edge where the surface eases
-    /// to the surround, metres.
+    /// Width of the band at the heightmap's edge that eases to the surround,
+    /// metres: outside the edge for heights, which keep the heightmap's all
+    /// the way to it, and inside it for masks and the sun.
     pub blend: f32,
 }
 
-impl TerrainSurround {
-    pub(crate) fn params(&self) -> crate::material::SurroundParams {
-        crate::material::SurroundParams {
-            center: self.center,
-            minmax: Vec2::new(self.min, self.max),
-            texel_size: self.texel_size,
-            blend: self.blend.max(1e-3),
-        }
+/// One layer of a [`TerrainSurround`].
+#[derive(Clone, Debug)]
+pub struct SurroundLayer {
+    /// 16-bit heights, read like the clipmap's heightmap: texel `i` sits `i`
+    /// texels from the image's corner.
+    pub heightmap: Handle<Image>,
+    /// Metres per texel.
+    pub texel_size: f32,
+    /// World XZ of its middle. The clipmap's heightmap stays centred on the
+    /// origin.
+    pub center: Vec2,
+    /// The sun reaching its ground, 0 to 1 in an 8-bit image the size of
+    /// `heightmap` and laid out like it. The crate doesn't bake it: the host
+    /// does, for its sun. Used only if every layer has one; otherwise the
+    /// surround is in full sun.
+    pub sun: Option<Handle<Image>>,
+    /// Its landform masks, as [`TerrainMasks::image`], covering the layer at
+    /// any size. Used only if every layer has them.
+    pub masks: Option<Handle<Image>>,
+}
+
+/// A fine layer fades to the next across this many of its own texels.
+const SURROUND_LAYER_BAND_TEXELS: f32 = 16.0;
+
+/// A clipmap's surround as its shaders bind it: one array per kind of image,
+/// a slice per layer. Stand-ins until [`assemble_surround`] builds them, and
+/// for good on a clipmap with no surround.
+#[derive(Component)]
+pub(crate) struct ClipmapSurround {
+    pub(crate) heights: Handle<Image>,
+    pub(crate) sun: Handle<Image>,
+    pub(crate) masks: Handle<Image>,
+    pub(crate) has_sun: bool,
+    pub(crate) has_masks: bool,
+    /// `count` is 0 until the arrays are built.
+    pub(crate) params: crate::material::SurroundParams,
+    /// Side of the origin-centred square that holds every layer, metres.
+    pub(crate) world_size: f32,
+    /// The layers' images can't make arrays; the terrain stays finite.
+    failed: bool,
+}
+
+impl ClipmapSurround {
+    /// Whether the clipmap is still waiting on its surround's images.
+    pub(crate) fn pending(&self, clipmap: &Clipmap) -> bool {
+        clipmap.surround.is_some() && !clipmap.looping && self.params.count == 0 && !self.failed
     }
 
-    /// Side of the origin-centred square that holds the whole surround, metres.
-    pub(crate) fn world_size(&self, texels: UVec2) -> f32 {
-        let half = 0.5 * self.texel_size * texels.max_element() as f32;
-        2.0 * (self.center.abs().max_element() + half)
+    pub(crate) fn active(&self) -> bool {
+        self.params.count > 0
+    }
+}
+
+/// `layers` slices of `width`×`height`, bound as an array even when there is
+/// one.
+fn array_image(width: u32, height: u32, layers: u32, format: TextureFormat, data: Vec<u8>) -> Image {
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureViewDescriptor, TextureViewDimension};
+    let mut image = Image::new(
+        Extent3d { width, height, depth_or_array_layers: layers },
+        TextureDimension::D2,
+        data,
+        format,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..default()
+    });
+    image
+}
+
+/// The layers' images of one kind as an array, if they have all loaded and
+/// agree in size. `texel_bytes` is what `format` takes per texel, which the
+/// images must hold whatever format they were tagged with on load.
+fn surround_array(
+    images: &Assets<Image>,
+    handles: &[&Handle<Image>],
+    format: TextureFormat,
+    texel_bytes: usize,
+) -> Option<Result<Image, String>> {
+    let mut size = None;
+    let mut data = Vec::new();
+    for handle in handles {
+        let image = images.get(*handle)?;
+        let this = image.size();
+        if *size.get_or_insert(this) != this {
+            return Some(Err(format!("layers differ in size: {:?} and {this:?}", size.unwrap())));
+        }
+        let Some(texels) = image.data.as_deref() else {
+            return Some(Err("a layer's image has no CPU data".into()));
+        };
+        if texels.len() != (this.x * this.y) as usize * texel_bytes {
+            return Some(Err(format!(
+                "a layer's image is {:?}, not {texel_bytes} bytes a texel",
+                image.texture_descriptor.format
+            )));
+        }
+        data.extend_from_slice(texels);
+    }
+    let size = size?;
+    Some(Ok(array_image(size.x, size.y, handles.len() as u32, format, data)))
+}
+
+/// The clipmap's own heightmap, for fading the surround to it.
+struct TileHeights<'a> {
+    texels: &'a [u8],
+    size: UVec2,
+    texel: f32,
+    min: f32,
+    max: f32,
+}
+
+fn smoothstep01(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// R16 texels of a `size` image at texel position `pos`, bilinear, clamped,
+/// as a 0..1 fraction of the encode range.
+fn bilinear_r16(texels: &[u8], size: UVec2, pos: Vec2) -> f32 {
+    let top = (size - 1).as_vec2();
+    let pos = pos.clamp(Vec2::ZERO, top);
+    let p0 = pos.floor();
+    let f = pos - p0;
+    let at = |x: f32, y: f32| {
+        let i = (y.min(top.y) as usize * size.x as usize + x.min(top.x) as usize) * 2;
+        u16::from_le_bytes([texels[i], texels[i + 1]]) as f32 / 65535.0
+    };
+    let near = at(p0.x, p0.y) * (1.0 - f.x) + at(p0.x + 1.0, p0.y) * f.x;
+    let far = at(p0.x, p0.y + 1.0) * (1.0 - f.x) + at(p0.x + 1.0, p0.y + 1.0) * f.x;
+    near * (1.0 - f.y) + far * f.y
+}
+
+/// Fades the surround's heights (`data`, a slice per layer of `size`) so the
+/// shaders can switch between sources without blending them: each layer eases
+/// to the next across the band inside its edge, and every layer takes the
+/// heightmap's heights where it lies and eases back to its own across
+/// `surround.blend` outside the heightmap's edge. Doing this per vertex instead
+/// cost the Quest about 2.5 ms a frame near the edge.
+fn fade_surround_heights(
+    data: &mut [u8],
+    size: UVec2,
+    surround: &TerrainSurround,
+    layers: &[SurroundLayer],
+    tile: Option<TileHeights>,
+) {
+    let (width, height) = (size.x as usize, size.y as usize);
+    let slice = width * height * 2;
+    let range = (surround.max - surround.min).max(1e-6);
+    let blend = surround.blend.max(1e-3);
+    let world = |layer: &SurroundLayer, x: usize, y: usize| {
+        layer.center + (Vec2::new(x as f32, y as f32) - 0.5 * size.as_vec2()) * layer.texel_size
+    };
+    // Coarsest first: a layer fades to the finished one outside it.
+    for k in (0..layers.len()).rev() {
+        let (before, rest) = data.split_at_mut((k + 1) * slice);
+        let own = &mut before[k * slice..];
+        let layer = &layers[k];
+        if let Some(next) = layers.get(k + 1) {
+            let next_texels = &rest[..slice];
+            for y in 0..height {
+                for x in 0..width {
+                    let inside = x.min(width - 1 - x).min(y).min(height - 1 - y) as f32;
+                    if inside >= SURROUND_LAYER_BAND_TEXELS {
+                        continue;
+                    }
+                    let weight = smoothstep01(inside / SURROUND_LAYER_BAND_TEXELS);
+                    let pos = (world(layer, x, y) - next.center) / next.texel_size + 0.5 * size.as_vec2();
+                    let beyond = bilinear_r16(next_texels, size, pos);
+                    let i = (y * width + x) * 2;
+                    let here = u16::from_le_bytes([own[i], own[i + 1]]) as f32 / 65535.0;
+                    let faded = beyond + (here - beyond) * weight;
+                    own[i..i + 2].copy_from_slice(&((faded * 65535.0).round() as u16).to_le_bytes());
+                }
+            }
+        }
+        let Some(tile) = &tile else { continue };
+        // The heightmap's texels span one texel short of its far edge
+        // (`heightmap_holds` in surround.wesl).
+        let half = 0.5 * tile.texel * tile.size.as_vec2();
+        let (low, high) = (-half, half - tile.texel);
+        for y in 0..height {
+            for x in 0..width {
+                let at = world(layer, x, y);
+                let outside = (low - at).max(at - high).max_element().max(0.0);
+                if outside >= blend {
+                    continue;
+                }
+                let weight = 1.0 - smoothstep01(outside / blend);
+                let metres = tile.min + bilinear_r16(tile.texels, tile.size, at / tile.texel + 0.5 * tile.size.as_vec2()) * (tile.max - tile.min);
+                let detail = ((metres - surround.min) / range).clamp(0.0, 1.0);
+                let i = (y * width + x) * 2;
+                let here = u16::from_le_bytes([own[i], own[i + 1]]) as f32 / 65535.0;
+                let faded = here + (detail - here) * weight;
+                own[i..i + 2].copy_from_slice(&((faded * 65535.0).round() as u16).to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Builds each clipmap's surround arrays once its layers' images have loaded,
+/// and points the materials at them.
+pub(crate) fn assemble_surround(
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<ExtendedMaterial<StandardMaterial, GridMaterial>>>,
+    mut clipmaps: Query<(Entity, &Clipmap, &ClipmapMaterials, &mut ClipmapSurround)>,
+) {
+    for (entity, clipmap, mats, mut bound) in &mut clipmaps {
+        if !bound.pending(clipmap) {
+            continue;
+        }
+        let surround = clipmap.surround.as_ref().expect("pending");
+        let layers = &surround.layers[..surround.layers.len().min(MAX_SURROUND_LAYERS)];
+        if layers.is_empty() {
+            continue;
+        }
+        let all = |pick: fn(&SurroundLayer) -> Option<&Handle<Image>>| {
+            layers.iter().map(pick).collect::<Option<Vec<_>>>()
+        };
+        let heights: Vec<_> = layers.iter().map(|layer| &layer.heightmap).collect();
+        let sun = all(|layer| layer.sun.as_ref());
+        let masks = all(|layer| layer.masks.as_ref());
+        // Wait for every image before building any, so the surround appears whole.
+        let wanted = heights.iter().chain(sun.iter().flatten()).chain(masks.iter().flatten());
+        if !wanted.clone().all(|handle| images.contains(*handle)) || !images.contains(&clipmap.heightmap) {
+            continue;
+        }
+        let build = |handles: &[&Handle<Image>], format, bytes| {
+            surround_array(&images, handles, format, bytes).expect("every image is loaded")
+        };
+        let built = (|| {
+            Ok::<_, String>((
+                build(&heights, TextureFormat::R16Unorm, 2)?,
+                sun.as_deref().map(|sun| build(sun, TextureFormat::R8Unorm, 1)).transpose()?,
+                masks.as_deref().map(|masks| build(masks, TextureFormat::Rgba8Unorm, 4)).transpose()?,
+            ))
+        })();
+        let (height_array, sun_array, mask_array) = match built {
+            Ok(built) => built,
+            Err(error) => {
+                warn!("terrain surround of {entity} dropped: {error}");
+                bound.failed = true;
+                continue;
+            }
+        };
+        let size = height_array.size();
+        let mut height_array = height_array;
+        let tile = images.get(&clipmap.heightmap).and_then(|image| {
+            let texels = image.data.as_deref()?;
+            // A PNG heightmap is R16Uint until `retag_png_heightmaps` has run.
+            matches!(image.texture_descriptor.format, TextureFormat::R16Unorm | TextureFormat::R16Uint).then_some(TileHeights {
+                texels,
+                size: image.size(),
+                texel: clipmap.texel_size,
+                min: clipmap.min,
+                max: clipmap.max,
+            })
+        });
+        if tile.is_none() {
+            warn!("terrain surround of {entity}: the heightmap has no R16 data to fade to, so its edge will step");
+        }
+        if let Some(data) = height_array.data.as_mut() {
+            fade_surround_heights(data, size, surround, layers, tile);
+        }
+        let handles: Vec<Handle<Image>> = wanted.map(|handle| (*handle).clone()).collect();
+        bound.heights = images.add(height_array);
+        if let Some(array) = sun_array {
+            bound.sun = images.add(array);
+            bound.has_sun = true;
+        }
+        if let Some(array) = mask_array {
+            bound.masks = images.add(array);
+            bound.has_masks = true;
+        }
+        // The arrays hold everything now.
+        for handle in handles {
+            images.remove(&handle);
+        }
+
+        let mut params = crate::material::SurroundParams {
+            minmax: Vec2::new(surround.min, surround.max),
+            blend: surround.blend.max(1e-3),
+            count: layers.len() as u32,
+            ..default()
+        };
+        let mut world_size = 0.0f32;
+        for (slot, layer) in params.layers.iter_mut().zip(layers) {
+            *slot = layer.center.extend(layer.texel_size).extend(SURROUND_LAYER_BAND_TEXELS * layer.texel_size);
+            let half = 0.5 * layer.texel_size * size.max_element() as f32;
+            world_size = world_size.max(2.0 * (layer.center.abs().max_element() + half));
+        }
+        bound.params = params;
+        bound.world_size = world_size;
+        for handle in [&mats.solid, &mats.wireframe] {
+            if let Some(mut material) = materials.get_mut(handle) {
+                material.extension.surround = bound.heights.clone();
+                material.extension.dev.surround = params;
+                material.extension.flags |= GridMaterial::FLAG_SURROUND;
+            }
+        }
     }
 }
 
@@ -394,16 +682,13 @@ fn retag_r16uint(image: &mut Image) -> bool {
 /// the same PNG through a standard image decoder).
 pub(crate) fn retag_png_heightmaps(mut images: ResMut<Assets<Image>>, clipmaps: Query<&Clipmap>) {
     for clipmap in &clipmaps {
-        let surround = clipmap.surround.as_ref().map(|surround| &surround.heightmap);
-        for heightmap in std::iter::once(&clipmap.heightmap).chain(surround) {
-            // `get_mut` only on a mismatch — it marks the asset modified, which
-            // would re-upload every heightmap every frame otherwise.
-            let needs_retag = images
-                .get(heightmap)
-                .is_some_and(|image| image.texture_descriptor.format == TextureFormat::R16Uint);
-            if needs_retag && let Some(mut image) = images.get_mut(heightmap) {
-                retag_r16uint(&mut image);
-            }
+        // `get_mut` only on a mismatch — it marks the asset modified, which
+        // would re-upload every heightmap every frame otherwise.
+        let needs_retag = images
+            .get(&clipmap.heightmap)
+            .is_some_and(|image| image.texture_descriptor.format == TextureFormat::R16Uint);
+        if needs_retag && let Some(mut image) = images.get_mut(&clipmap.heightmap) {
+            retag_r16uint(&mut image);
         }
     }
 }
@@ -461,12 +746,22 @@ pub(crate) fn init_clipmaps(
         if clipmap.looping && clipmap.surround.is_some() {
             warn!("a looping clipmap has no edge for a surround to carry on from; ignoring the surround");
         }
-        let surround = clipmap.surround.as_ref().filter(|_| !clipmap.looping);
+        // Stand-ins until `assemble_surround` has the real arrays, which sets
+        // `FLAG_SURROUND` with them.
+        let surround = ClipmapSurround {
+            heights: images.add(array_image(1, 1, 1, TextureFormat::R16Unorm, vec![0; 2])),
+            sun: images.add(array_image(1, 1, 1, TextureFormat::R8Unorm, vec![255])),
+            masks: images.add(array_image(1, 1, 1, TextureFormat::Rgba8Unorm, vec![0; 4])),
+            has_sun: false,
+            has_masks: false,
+            params: default(),
+            world_size: 0.0,
+            failed: false,
+        };
         // Quality bits packed into `flags` alongside the per-material wireframe bit
         // (bit2 = single-layer detail, bit3 = looping).
-        let quality_bits = ((quality.detail_layers <= 1) as u32) << 2
-            | (clipmap.looping as u32) << 3
-            | if surround.is_some() { GridMaterial::FLAG_SURROUND } else { 0 };
+        let quality_bits =
+            ((quality.detail_layers <= 1) as u32) << 2 | (clipmap.looping as u32) << 3;
         // One material per clipmap, shared by every LOD grid (identical across
         // levels). `wireframe` is the only per-material variant.
         let mut make_material = |wireframe: u32| {
@@ -474,9 +769,7 @@ pub(crate) fn init_clipmaps(
                 base: StandardMaterial::default(),
                 extension: GridMaterial {
                     heightmap: clipmap.heightmap.clone(),
-                    // The heightmap stands in while there's no surround: the
-                    // binding can't be empty, and nothing reads it then.
-                    surround: surround.map_or(&clipmap.heightmap, |surround| &surround.heightmap).clone(),
+                    surround: surround.heights.clone(),
                     vt_albedo: vt.albedo.clone(),
                     vt_normal: vt.normal.clone(),
                     sun_shadow_field: rvt_sun_shadow.clone(),
@@ -488,7 +781,6 @@ pub(crate) fn init_clipmaps(
                             holes,
                             hole_count,
                             ring_half_cells: clipmap.half_width as f32,
-                            surround: surround.map(TerrainSurround::params).unwrap_or_default(),
                             ..DevParams::default()
                         }
                     },
@@ -521,6 +813,7 @@ pub(crate) fn init_clipmaps(
             Transform::default(),
             Visibility::default(),
             clipmap_materials,
+            surround,
             crate::TerrainSunShadow {
                 field: rvt_sun_shadow.clone(),
                 params: crate::SunShadowParams::unbaked(),

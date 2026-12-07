@@ -100,7 +100,9 @@ fn init_vt_pipeline(
                 uniform_buffer::<crate::vt::TerrainParams>(false),
                 uniform_buffer::<crate::vt::CompositeTerrain>(false),
                 texture_2d(TextureSampleType::Float { filterable: false }),
-                texture_2d(TextureSampleType::Float { filterable: false }),
+                texture_2d_array(TextureSampleType::Float { filterable: false }),
+                texture_2d_array(TextureSampleType::Float { filterable: false }),
+                texture_2d_array(TextureSampleType::Float { filterable: false }),
             ),
         ),
     );
@@ -333,6 +335,8 @@ fn composite_vt(
             Some(vt_normal),
             Some(masks),
             Some(surround),
+            Some(surround_sun),
+            Some(surround_masks),
         ) = (
             images.get(sources.heightmap),
             images.get(sources.albedo_array),
@@ -342,6 +346,8 @@ fn composite_vt(
             images.get(sources.vt_normal),
             images.get(sources.masks),
             images.get(sources.surround),
+            images.get(sources.surround_sun),
+            images.get(sources.surround_masks),
         ) else {
             return false;
         };
@@ -380,6 +386,8 @@ fn composite_vt(
                 terrain,
                 &masks.texture_view,
                 &surround.texture_view,
+                &surround_sun.texture_view,
+                &surround_masks.texture_view,
             )),
         );
         if let Some(light) = request.light {
@@ -549,6 +557,8 @@ mod tests {
                 orm_array: AssetId::default(),
                 masks: AssetId::default(),
                 surround: AssetId::default(),
+                surround_sun: AssetId::default(),
+                surround_masks: AssetId::default(),
                 vt_albedo: AssetId::default(),
                 vt_normal: AssetId::default(),
                 sun_shadow: AssetId::default(),

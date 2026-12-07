@@ -1,6 +1,7 @@
 // Bakes the sun shadow-ceiling field: a texture indexed by world XZ, rendered by
 // a top-down orthographic camera over a flat quad covering the terrain.
 import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_wilderness::surround::{Surround, heightmap_holds, surround_height};
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var heightmap_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var heightmap_sampler: sampler;
@@ -14,6 +15,10 @@ import bevy_pbr::render::forward_io::VertexOutput;
 // Written to alpha, which no reader uses, so `bake_check.wesl` can tell this
 // bake's texels from an earlier bake's.
 @group(constants::MATERIAL_BIND_GROUP) @binding(16) var<uniform> stamp: f32;
+// The clipmap's surround, whose ground shadows the terrain too: its heights, a
+// slice per layer, or a stand-in while `surround.count` is 0.
+@group(constants::MATERIAL_BIND_GROUP) @binding(17) var surround_texture: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(18) var<uniform> surround: Surround;
 
 fn heightmap_uv(world_xz: vec2<f32>) -> vec2<f32> {
     let texture_size = vec2<f32>(textureDimensions(heightmap_texture));
@@ -44,8 +49,13 @@ fn height_bilinear(uv: vec2<f32>, lod: i32) -> f32 {
     return mix(hx0, hx1, f.y);
 }
 
-// World-space terrain height at a position.
+// World-space terrain height at a position. Matches `base_height_at` in
+// `terrain.wesl`.
 fn terrain_height(world_xz: vec2<f32>) -> f32 {
+    let half = 0.5 * texel_size * vec2<f32>(textureDimensions(heightmap_texture));
+    if surround.count > 0u && !heightmap_holds(half, texel_size, world_xz) {
+        return surround_height(surround_texture, surround, world_xz);
+    }
     let h = height_bilinear(heightmap_uv(world_xz), 0);
     return h * (minmax.y - minmax.x) + minmax.x;
 }
@@ -92,6 +102,8 @@ fn shadow_ceiling(world_xz: vec2<f32>) -> vec2<f32> {
     // Height the ray gains per metre travelled horizontally.
     let rise = sun_direction.y / track_len;
 
+    // The highest ground there is, in the heightmap or the surround.
+    let top = select(minmax.y, max(minmax.y, surround.minmax.y), surround.count > 0u);
     var step = STEP0;
     var t = STEP0;
     for (var i = 0; i < STEPS; i++) {
@@ -101,7 +113,7 @@ fn shadow_ceiling(world_xz: vec2<f32>) -> vec2<f32> {
         // Nothing beyond here can win: even terrain at max height would graze
         // below the ceiling we already have. Ends the march early under a high
         // sun, where the ray clears the terrain almost immediately.
-        if minmax.y - t * rise <= ceiling {
+        if top - t * rise <= ceiling {
             break;
         }
         let candidate = terrain_height(world_xz + dir * t) - t * rise;

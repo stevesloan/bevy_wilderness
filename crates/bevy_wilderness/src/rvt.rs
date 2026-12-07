@@ -310,6 +310,12 @@ pub(crate) struct BakeMaterial {
     /// See [`ClipmapRvt::bake_stamp`].
     #[uniform(16)]
     stamp: f32,
+    /// The clipmap's surround, whose ground shadows the terrain too, or a
+    /// stand-in while `surround_params.count` is 0.
+    #[texture(17, dimension = "2d_array")]
+    surround: Handle<Image>,
+    #[uniform(18)]
+    surround_params: crate::material::SurroundParams,
 }
 
 impl Material for BakeMaterial {
@@ -359,11 +365,13 @@ pub(crate) fn init_rvt(
         &Clipmap,
         &mut ClipmapRvt,
         &mut crate::TerrainSunShadow,
+        &crate::clipmap::ClipmapSurround,
     )>,
     suns: Query<&GlobalTransform, With<DirectionalLight>>,
 ) {
-    for (clipmap_entity, clipmap, mut rvt, mut sun_shadow) in &mut clipmaps {
-        if rvt.initialized {
+    for (clipmap_entity, clipmap, mut rvt, mut sun_shadow, surround) in &mut clipmaps {
+        // The bake marches over the surround too, so it waits for it.
+        if rvt.initialized || surround.pending(clipmap) {
             continue;
         }
         let Some(heightmap) = images.get(&clipmap.heightmap) else {
@@ -377,7 +385,9 @@ pub(crate) fn init_rvt(
         // (same as the other RVT targets), so validity carries over — unless the
         // target was blanked by a resize, which clears it in the rebake path.
         let was_valid = sun_shadow.params.valid;
-        sun_shadow.params = crate::SunShadowParams::pending(world_size, clipmap.min, clipmap.max);
+        // No ceiling tops the highest ground there is, the surround's included.
+        let top = if surround.active() { clipmap.max.max(surround.params.minmax.y) } else { clipmap.max };
+        sun_shadow.params = crate::SunShadowParams::pending(world_size, clipmap.min, top);
         sun_shadow.params.valid = was_valid;
         rvt.initialized = true;
         // Kept in sync with the targets below.
@@ -394,6 +404,8 @@ pub(crate) fn init_rvt(
                 sun_direction,
                 looping: clipmap.looping as u32,
                 stamp,
+                surround: surround.heights.clone(),
+                surround_params: surround.params,
             })
         };
         let quad = meshes.add(Plane3d::default().mesh().size(world_size, world_size));

@@ -84,14 +84,17 @@ pub(crate) struct DevParams {
     pub(crate) surround: SurroundParams,
 }
 
-/// Where a [`TerrainSurround`](crate::TerrainSurround) lies and how its
-/// texels decode. Matches `Surround` in `terrain.wesl`.
+/// A clipmap's [`TerrainSurround`](crate::TerrainSurround) as its shaders read
+/// it. Matches `Surround` in `surround.wesl`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, Reflect)]
 pub(crate) struct SurroundParams {
-    pub(crate) center: Vec2,
     pub(crate) minmax: Vec2,
-    pub(crate) texel_size: f32,
     pub(crate) blend: f32,
+    /// Layers in use; 0 with no surround.
+    pub(crate) count: u32,
+    /// Per layer, finest first: centre XZ, metres per height texel, width of
+    /// the band inside its edge that fades to the next layer.
+    pub(crate) layers: [Vec4; crate::MAX_SURROUND_LAYERS],
 }
 
 impl Default for DevParams {
@@ -180,10 +183,9 @@ pub(crate) struct GridMaterial {
     #[texture(102)]
     #[sampler(103)]
     pub(crate) heightmap: Handle<Image>,
-    /// [`TerrainSurround::heightmap`](crate::TerrainSurround::heightmap), or
-    /// the heightmap standing in. Read with `textureLoad`, so it needs no
-    /// sampler.
-    #[texture(112)]
+    /// The surround's heights, a slice per layer, or a stand-in. Read with
+    /// `textureLoad`, so it needs no sampler. Kept by `assemble_surround`.
+    #[texture(112, dimension = "2d_array")]
     pub(crate) surround: Handle<Image>,
     // The texture clipmap's arrays, the shadow field and the baked light share
     // the clipmap's sampler (122): linear, repeating.

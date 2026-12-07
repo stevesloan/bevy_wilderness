@@ -22,7 +22,7 @@ mod vt_render;
 
 pub use baked_light::{BakedLightRegion, MAX_BAKED_LIGHT_REGIONS, TerrainBakedLight};
 pub use clipmap::{
-    CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, TerrainLayer, TerrainMasks, TerrainSurround,
+    CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, SurroundLayer, TerrainLayer, TerrainMasks, TerrainSurround, MAX_SURROUND_LAYERS,
 };
 #[cfg(feature = "editing")]
 pub use clipmap::{ClipmapStamp, RebakeRequested};
@@ -53,6 +53,8 @@ impl Plugin for ClipmapPlugin {
         // Sampling for the baked sun shadow-ceiling field, imported by game
         // materials that want terrain shadow on their own meshes.
         load_shader_library!(app, "sun_shadow.wesl");
+        // The surround's reads, shared by the terrain, composite and bake.
+        load_shader_library!(app, "surround.wesl");
         embedded_asset!(app, "terrain.wesl");
         embedded_asset!(app, "bake.wesl");
         embedded_asset!(app, "bake_check.wesl");
@@ -96,6 +98,7 @@ impl Plugin for ClipmapPlugin {
                 Update,
                 (
                     update_grids,
+                    clipmap::assemble_surround.before(init_rvt).before(vt::update_vt),
                     height_mips::sync_height_source,
                     clipmap::sync_holes,
                     clipmap::sync_detail,
