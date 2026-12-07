@@ -27,7 +27,7 @@ use bevy_wilderness_editor::{
     NewTerrainRequested, PointerBlocked, RebakeRequested, RebakeSettings, RedoRequest, SculptMode,
     SeamOverlay, StampData, StampSettings, TerrainGesture, TerrainLoaded, TerrainQuality, ToolId,
     UndoBuffer, UndoHistory, UndoRequest, WorldImportRequested, WorldImportRun,
-    WorldImportSettings, WorldImportSource, WorldImported,
+    WorldImportEdge, WorldImportSettings, WorldImportSource, WorldImported,
 };
 
 /// Named lat/lon starting points for the world-import section — dramatic,
@@ -604,7 +604,24 @@ impl TerrainUi<'_, '_> {
                  but only covers the United States. Auto uses it where it reaches \
                  and falls back everywhere else.",
             );
-        ui.checkbox(&mut self.world_import.seamless, "seamless loop")
+        ui.horizontal(|ui| {
+            ui.label("past the edge");
+            ui.selectable_value(&mut self.world_import.edge, WorldImportEdge::Loop, "loop")
+                .on_hover_text("The map repeats in every direction");
+            ui.selectable_value(
+                &mut self.world_import.edge,
+                WorldImportEdge::Surround,
+                "real surroundings",
+            )
+            .on_hover_text(
+                "Also fetches the ground around the map, out to about 30 km, for the \
+                 host to draw past its edge. The map itself stops at its edge.",
+            );
+        });
+        ui.add_enabled(
+            self.world_import.edge == WorldImportEdge::Loop,
+            egui::Checkbox::new(&mut self.world_import.seamless, "seamless loop"),
+        )
             .on_hover_text(
                 "Earth doesn't tile: without this the map repeats against a cliff \
                  hundreds of meters high. Removes the overall trend across the map \

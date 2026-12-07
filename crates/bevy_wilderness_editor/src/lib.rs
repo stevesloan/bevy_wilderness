@@ -77,7 +77,8 @@ pub use terrain::{Editable, EditableTerrain, TerrainHeight, TerrainRegionChanged
 pub use tools::{ActiveTool, EditorTools, ToolId, ToolInfo, tool_active};
 pub use undo::{RedoRequest, UndoAction, UndoApplied, UndoHistory, UndoRequest};
 pub use world::{
-    WorldImportRequested, WorldImportRun, WorldImportSettings, WorldImportSource, WorldImported,
+    ImportedSurround, ImportedSurroundLayer, WorldImportEdge, WorldImportRequested, WorldImportRun,
+    WorldImportSettings, WorldImportSource, WorldImported,
 };
 // The manual-bake trigger, bake-completion marker (docs/editor.md), and the
 // quality profile a UI's quality section edits, re-exported so a UI crate can

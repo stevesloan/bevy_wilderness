@@ -188,7 +188,7 @@ Messages: `UndoRequest`, `RedoRequest` → `UndoApplied { label, redone }`.
 ## 9. Real-world import
 
 `WorldImportRequested { terrain }` with `WorldImportSettings { latitude,
-longitude, vertical_scale, source, seamless }` fills the map with real Earth
+longitude, vertical_scale, source, seamless, edge }` fills the map with real Earth
 elevation centered on a point. Runs on `AsyncComputeTaskPool`
 (`WorldImportRun::progress()`), lands as `WorldImported { error, note }`.
 
@@ -201,6 +201,15 @@ elevation centered on a point. Runs on `AsyncComputeTaskPool`
 `seamless` (looping terrain only) makes the crop tile without a seam using the
 periodic-plus-smooth decomposition (Moisan 2011, FFT Poisson solve,
 `periodic.rs`).
+
+`edge` is what lies past the map. `Loop` is the map again. `Surround` also
+fetches the ground around it from the global tiles, as two 2048² layers at 8 m
+and 32 m a texel centred on the map, on the map's own zero (matched to it by
+the median difference where they overlap, since lidar and the tiles measure
+from different surfaces), and leaves them on the terrain as an
+`ImportedSurround`. The crate stops there: making a `TerrainSurround` of the
+layers, baking its sun and masks, and spawning a clipmap that doesn't loop are
+the host's, because a clipmap takes both when it spawns.
 
 ## 10. Seam overlay
 

@@ -127,6 +127,44 @@ impl WorldImportSource {
     }
 }
 
+/// What lies past the edge of an imported map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorldImportEdge {
+    /// The map itself again, for a looping terrain.
+    #[default]
+    Loop,
+    /// The real ground around it, out to the horizon: the import also brings
+    /// back an [`ImportedSurround`].
+    Surround,
+}
+
+/// Side of each surround layer an import fetches, texels.
+const SURROUND_SIDE: u32 = 2048;
+
+/// Metres per texel of the surround layers an import fetches, finest first:
+/// the global tiles' own detail, then a quarter of it for the horizon.
+const SURROUND_TEXELS: [f32; 2] = [8.0, 32.0];
+
+/// The ground around a [`WorldImportEdge::Surround`] import, on the terrain it
+/// was imported into until the host takes it. The crate fetches it and stops
+/// there: giving the clipmap a `TerrainSurround` made of it, and baking that
+/// surround's sun and masks, are the host's.
+#[derive(Component, Debug, Clone, Default)]
+pub struct ImportedSurround {
+    /// Finest first, each centred on the terrain and inside the next.
+    pub layers: Vec<ImportedSurroundLayer>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportedSurroundLayer {
+    /// Heights in metres on the terrain's zero, `side` × `side`, laid out as
+    /// `TerrainSurround` reads them: texel `i` sits `i` texels from the
+    /// layer's corner. They aren't held to the terrain's encode range.
+    pub heights: Vec<f32>,
+    pub side: u32,
+    pub texel_size: f32,
+}
+
 /// Where a map sits on Earth and how big its texels are.
 ///
 /// Both import sources share this, so the same coordinates and extent select
@@ -210,6 +248,8 @@ pub struct WorldImportSettings {
     /// A crop of Earth is not periodic, so a looping terrain otherwise repeats
     /// against a cliff hundreds of meters high. Ignored on finite terrains.
     pub seamless: bool,
+    /// What lies past the map's edge.
+    pub edge: WorldImportEdge,
 }
 
 impl Default for WorldImportSettings {
@@ -221,6 +261,7 @@ impl Default for WorldImportSettings {
             vertical_scale: 1.0,
             source: WorldImportSource::default(),
             seamless: true,
+            edge: WorldImportEdge::default(),
         }
     }
 }
@@ -259,6 +300,7 @@ pub struct WorldImportRun {
 struct Finished {
     heights: Vec<f32>,
     note: String,
+    surround: Option<ImportedSurround>,
 }
 
 impl WorldImportRun {
@@ -373,6 +415,10 @@ pub(crate) fn apply_finished_imports(
             Ok(finished) => {
                 let heights = finished.heights;
                 note = Some(finished.note);
+                match finished.surround {
+                    Some(surround) => commands.entity(entity).insert(surround),
+                    None => commands.entity(entity).remove::<ImportedSurround>(),
+                };
                 let old = &terrain.field;
                 let mut field = TerrainField::flat(
                     old.dimensions().x,
@@ -417,6 +463,10 @@ struct ImportJob {
     longitude: f64,
     vertical_scale: f32,
     seamless: bool,
+    surround: bool,
+    /// Where in a texel its sample is taken: the middle for the terrain,
+    /// the corner for a surround layer.
+    sample_at: f64,
     source: WorldImportSource,
     zoom: u8,
     sources: Sources,
@@ -437,27 +487,105 @@ impl ImportJob {
             latitude,
             longitude: settings.longitude,
             vertical_scale: settings.vertical_scale,
-            // A finite terrain has no repeat, so nothing to reconcile.
-            seamless: settings.seamless && field.looping(),
+            // A finite terrain has no repeat, so nothing to reconcile; nor
+            // has one whose edge carries on into the real ground around it.
+            seamless: settings.seamless
+                && field.looping()
+                && settings.edge == WorldImportEdge::Loop,
+            surround: settings.edge == WorldImportEdge::Surround,
+            sample_at: 0.5,
             source: settings.source,
             zoom: 0,
             sources,
             done: Arc::new(AtomicU32::new(0)),
             total: Arc::new(AtomicU32::new(1)),
         };
-        // Zoom whose ground resolution best matches the texel size, stepped
-        // down until the covering tile rect fits the budget.
-        let target = job.texel_size as f64;
-        let ideal = (ZOOM0_RESOLUTION * job.latitude.to_radians().cos() / target).log2();
+        job.fit_zoom();
+        job
+    }
+
+    /// Pick the zoom whose ground resolution best matches the texel size,
+    /// stepped down until the covering tile rect fits the budget.
+    fn fit_zoom(&mut self) {
+        let target = self.texel_size as f64;
+        let ideal = (ZOOM0_RESOLUTION * self.latitude.to_radians().cos() / target).log2();
         let mut zoom = (ideal.round() as i32).clamp(0, MAX_ZOOM as i32) as u8;
         loop {
-            job.zoom = zoom;
-            if job.tile_count() <= MAX_TILES || zoom == 0 {
+            self.zoom = zoom;
+            if self.tile_count() <= MAX_TILES || zoom == 0 {
                 break;
             }
             zoom -= 1;
         }
+    }
+
+    /// The job for one surround layer about the same point, from the global
+    /// tiles, counting its tiles into this job's progress.
+    fn layer(&self, texel_size: f32) -> Self {
+        let mut job = Self {
+            dims: UVec2::splat(SURROUND_SIDE),
+            texel_size,
+            min: self.min,
+            max: self.max,
+            latitude: self.latitude,
+            longitude: self.longitude,
+            vertical_scale: self.vertical_scale,
+            seamless: false,
+            surround: false,
+            sample_at: 0.0,
+            source: WorldImportSource::Global,
+            zoom: 0,
+            sources: self.sources.clone(),
+            done: self.done.clone(),
+            total: self.total.clone(),
+        };
+        job.fit_zoom();
         job
+    }
+
+    /// The surround's layers in raw metres, and what to add to them to put
+    /// them on the datum of `heights`, this job's own raw elevation.
+    ///
+    /// The terrain may have come from lidar, which measures from another
+    /// surface than the global tiles, so the two are compared where they
+    /// overlap: the median difference, which a few steep texels can't pull.
+    fn read_surround(&self, heights: &[f32]) -> Result<(Vec<ImportedSurroundLayer>, f32), String> {
+        let jobs: Vec<Self> = SURROUND_TEXELS.iter().map(|&texel| self.layer(texel)).collect();
+        let tiles: u64 = jobs.iter().map(Self::tile_count).sum();
+        self.total.fetch_add(tiles as u32, Ordering::Relaxed);
+        let layers = jobs
+            .iter()
+            .map(|job| {
+                Ok(ImportedSurroundLayer {
+                    heights: job.resample_terrarium()?,
+                    side: SURROUND_SIDE,
+                    texel_size: job.texel_size,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let finest = &layers[0];
+        let side = finest.side as usize;
+        let step = ((finest.texel_size / self.texel_size).round() as usize).max(1);
+        let mut differences = Vec::new();
+        for y in (0..self.dims.y as usize).step_by(step) {
+            for x in (0..self.dims.x as usize).step_by(step) {
+                let world = |texel: usize, count: u32| {
+                    (texel as f64 + 0.5 - count as f64 * 0.5) * self.texel_size as f64
+                };
+                let at = |metres: f64| metres / finest.texel_size as f64 + side as f64 * 0.5;
+                let around = sample_bilinear(
+                    &finest.heights,
+                    side,
+                    side,
+                    at(world(x, self.dims.x)),
+                    at(world(y, self.dims.y)),
+                );
+                differences.push(heights[y * self.dims.x as usize + x] - around);
+            }
+        }
+        differences.sort_by(f32::total_cmp);
+        Ok((layers, differences[differences.len() / 2]))
     }
 
     /// The covering tile rect at the current zoom: `(tx0, ty0, tx1, ty1)`,
@@ -639,8 +767,8 @@ impl ImportJob {
                 let stitched = &stitched;
                 scope.spawn(async move {
                     for (i, out) in chunk.iter_mut().enumerate() {
-                        let x = (i % dims.x as usize) as f64 + 0.5;
-                        let y = (row0 + i / dims.x as usize) as f64 + 0.5;
+                        let x = (i % dims.x as usize) as f64 + job.sample_at;
+                        let y = (row0 + i / dims.x as usize) as f64 + job.sample_at;
                         let (px, py) = job.global_pixel(x, y);
                         *out = sample_bilinear(
                             stitched,
@@ -669,6 +797,17 @@ impl ImportJob {
         // Relative landing: the region's floor sits at the encode minimum,
         // relief rises from there (scaled), clamped into the encode range.
         let floor = heights.iter().copied().fold(f32::MAX, f32::min);
+        let surround = if self.surround {
+            let (mut layers, datum) = self.read_surround(&heights)?;
+            for layer in &mut layers {
+                for h in &mut layer.heights {
+                    *h = self.min + (*h + datum - floor) * self.vertical_scale;
+                }
+            }
+            Some(ImportedSurround { layers })
+        } else {
+            None
+        };
         let mut clipped = 0usize;
         for h in &mut heights {
             let scaled = self.min + (*h - floor) * self.vertical_scale;
@@ -683,7 +822,11 @@ impl ImportJob {
                  ceiling — lower vertical scale or widen the terrain's min/max range"
             );
         }
-        Ok(Finished { heights, note })
+        Ok(Finished {
+            heights,
+            note,
+            surround,
+        })
     }
 }
 
@@ -738,6 +881,7 @@ mod tests {
             // the National Map first.
             source: WorldImportSource::Global,
             seamless: false,
+            edge: WorldImportEdge::Loop,
         }
     }
 
@@ -851,6 +995,49 @@ mod tests {
             (rise - expected_rise).abs() / expected_rise < 0.05,
             "rise {rise:.1} vs expected {expected_rise:.1}"
         );
+    }
+
+    /// The surround is the same ground as the terrain where they overlap, and
+    /// carries on past its edge on the same zero.
+    #[test]
+    fn a_surround_import_continues_the_terrain() {
+        let terrain = terrain(256, 2.0, -50.0, 10_000.0);
+        let mut cfg = settings(0.0, 0.0);
+        cfg.edge = WorldImportEdge::Surround;
+        let finished = ImportJob::new(&terrain, &cfg, tile_sources(ramp_fetch()))
+            .run()
+            .expect("synthetic import must succeed");
+        let surround = finished.surround.expect("a surround was asked for");
+        assert_eq!(surround.layers.len(), SURROUND_TEXELS.len());
+
+        // The terrain's texel at 100.5 texels east of its west edge is 55 m
+        // east of the middle; so is the finest layer's corner sample 6.875
+        // texels east of its own middle.
+        let finest = &surround.layers[0];
+        let side = finest.side as usize;
+        let inside = finished.heights[128 * 256 + 155];
+        let east = (155.0 + 0.5 - 128.0) * 2.0;
+        let around = sample_bilinear(
+            &finest.heights,
+            side,
+            side,
+            east / finest.texel_size as f64 + side as f64 * 0.5,
+            side as f64 * 0.5,
+        );
+        assert!(
+            (inside - around).abs() < 0.05,
+            "terrain {inside} against its surround {around}"
+        );
+
+        for layer in &surround.layers {
+            let side = layer.side as usize;
+            let row = &layer.heights[side / 2 * side..][..side];
+            assert!(row[side - 1] > row[0], "the ramp carries on east");
+            assert!(
+                row[0] < -50.0,
+                "west of the terrain the ground is below its floor"
+            );
+        }
     }
 
     /// A looping terrain repeats forever, so a crop of a non-periodic world

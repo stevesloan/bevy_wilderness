@@ -4,6 +4,10 @@
 //! needs a visibility aid: this draws a gizmo ring around the tile the camera
 //! is over, hugging the terrain surface, so you can see where the map repeats
 //! while sculpting across it.
+//!
+//! A terrain that doesn't loop gets the ring round its one tile: with a
+//! surround drawn past it, that edge is as hard to see, and it is where the
+//! editable ground stops.
 
 use bevy::prelude::*;
 use bevy_wilderness::Clipmap;
@@ -18,8 +22,8 @@ const LINE_LIFT: f32 = 1.5;
 /// without pushing thousands of gizmo segments per frame.
 const SAMPLE_STEP_TEXELS: u32 = 4;
 
-/// Toggleable tile-boundary visualization for looping terrains. A UI (or
-/// a keybind in the example) flips `enabled`; finite terrains draw nothing.
+/// Toggleable tile-boundary visualization. A UI (or a keybind in the
+/// example) flips `enabled`.
 #[derive(Resource, Clone, Copy)]
 pub struct SeamOverlay {
     pub enabled: bool,
@@ -33,7 +37,8 @@ impl Default for SeamOverlay {
 
 /// Draw the boundary ring of the tile instance under each terrain's target
 /// camera. Neighboring instances share edges, so one ring marks every nearby
-/// seam; the ring follows the camera from repeat to repeat.
+/// seam; the ring follows the camera from repeat to repeat. A terrain that
+/// doesn't loop has the one tile, wherever the camera is.
 pub(crate) fn draw_seam_overlay(
     overlay: Res<SeamOverlay>,
     terrains: Query<(&EditableTerrain, &Clipmap)>,
@@ -44,9 +49,6 @@ pub(crate) fn draw_seam_overlay(
         return;
     }
     for (terrain, clipmap) in &terrains {
-        if !terrain.field.looping() {
-            continue;
-        }
         let Ok(camera) = cameras.get(clipmap.target) else {
             continue;
         };
@@ -55,7 +57,11 @@ pub(crate) fn draw_seam_overlay(
         let half = field.half_extent();
         // Min corner of the tile instance containing the camera (the base
         // tile spans [-half, half)).
-        let tile = ((camera.translation().xz() + half) / size).floor();
+        let tile = if field.looping() {
+            ((camera.translation().xz() + half) / size).floor()
+        } else {
+            Vec2::ZERO
+        };
         let origin = tile * size - half;
 
         let color = Color::srgb(0.25, 0.8, 1.0);
