@@ -458,13 +458,14 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> VertexOutput {
     return out;
 }
 
-// Octahedral decode of a 0..1 encoded unit vector (2 channels).
+// Octahedral decode of a 0..1 encoded unit vector (2 channels), folded
+// around world up as `vt_composite.wesl`'s `oct_encode` writes it.
 fn oct_decode(f: vec2<f32>) -> vec3<f32> {
     let e = f * 2.0 - 1.0;
-    let n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
-    let t = max(-n.z, 0.0);
-    let xy = n.xy + select(vec2(t), vec2(-t), n.xy >= vec2(0.0));
-    return normalize(vec3<f32>(xy, n.z));
+    let up = 1.0 - abs(e.x) - abs(e.y);
+    let t = max(-up, 0.0);
+    let xz = e + select(vec2(t), vec2(-t), e >= vec2(0.0));
+    return normalize(vec3<f32>(xz.x, up, xz.y));
 }
 
 // Everything below is fragment shading — compiled only for the pipelines that

@@ -484,10 +484,13 @@ fn oct_wrap(v: vec2<f32>) -> vec2<f32> {
     return (1.0 - abs(v.yx)) * select(vec2(-1.0), vec2(1.0), v >= vec2(0.0));
 }
 
+// Folded around world up (`terrain.wesl`'s `oct_decode` unfolds it): a
+// heightfield's normals all point up, so none cross the fold, where filtering
+// between texels on either side would blend in a normal from the far side.
 fn oct_encode(n: vec3<f32>) -> vec2<f32> {
     let m = abs(n.x) + abs(n.y) + abs(n.z);
-    var v = n.xy / m;
-    v = select(oct_wrap(v), v, n.z >= 0.0);
+    var v = n.xz / m;
+    v = select(oct_wrap(v), v, n.y >= 0.0);
     return v * 0.5 + 0.5;
 }
 
