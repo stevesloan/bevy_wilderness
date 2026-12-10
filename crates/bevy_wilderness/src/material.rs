@@ -206,6 +206,10 @@ pub(crate) struct GridMaterial {
     /// by `sync_fog_shadow_volume`.
     #[texture(134, dimension = "3d")]
     pub(crate) fog_shadow_volume: Handle<Image>,
+    /// [`MistPoolMap::image`](crate::MistPoolMap::image), kept current by
+    /// `sync_mist_pool`.
+    #[texture(135)]
+    pub(crate) mist_pool: Handle<Image>,
     /// Dev/experiment and editing scalars packed into one uniform — see
     /// [`DevParams`]. Frees two binding slots vs. separate
     /// uniforms; the freed 112/113 stay clear as ceiling headroom.

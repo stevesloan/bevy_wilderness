@@ -2,6 +2,10 @@
 // itself, molecules and aerosols each thinning at their own height (Crytek/
 // Wenzel, with more layers). Imported by the terrain shader and by any material
 // that fogs itself, in the lit colour before tonemapping.
+//
+// The mist can pool in the terrain's gullies instead (`mist_pool.rs`): a map
+// holds the surface it fills to, and `fog_layers` reads it along the sight
+// line. The functions that take no map give a pooled mist none.
 
 import bevy_wilderness::sun_shadow::{SunShadowParams, MIN_PENUMBRA};
 
@@ -26,6 +30,13 @@ struct HeightFog {
     haze_back: vec3<f32>,     // the haze's sunlight past haze_color by cos² to the sun, cd/m²
     haze_glow: vec3<f32>,     // the haze's glow around the sun, by Henyey-Greenstein over its even share, cd/m²
     haze_glow_width: vec3<f32>, // that glow's g per channel
+    pool_inv_size: vec2<f32>, // world XZ to the mist pool's map, uv = xz * this + 0.5; 0 with the mist unpooled
+    pool_steps: u32,          // points a sight line reads the pool at
+}
+
+// Whether the mist pools in gullies, its base the pool's map and not base_height.
+fn mist_pooled(fog: HeightFog) -> bool {
+    return fog.pool_inv_size.x > 0.0;
 }
 
 // Whether any layer has density.
@@ -63,13 +74,120 @@ fn height_fog_layers(fog: HeightFog, cam_pos: vec3<f32>, world_pos: vec3<f32>) -
 }
 
 // Each layer's optical depth along `dist` metres from `origin_y`, in its own
-// units: multiply by its extinction for a channel's.
+// units: multiply by its extinction for a channel's. A pooled mist's is 0:
+// `fog_layers` has it.
 fn layers_along(fog: HeightFog, origin_y: f32, dist: f32, dir_y: f32) -> vec3<f32> {
     return vec3<f32>(
-        layer_depth(fog.density, fog.falloff, fog.base_height, origin_y, dist, dir_y),
+        layer_depth(select(fog.density, 0.0, mist_pooled(fog)), fog.falloff, fog.base_height, origin_y, dist, dir_y),
         layer_depth(fog.molecule_density, fog.molecule_falloff, fog.base_height, origin_y, dist, dir_y),
         layer_depth(fog.aerosol_density, fog.aerosol_falloff, fog.base_height, origin_y, dist, dir_y),
     );
+}
+
+// Optical depth of pooled mist along `dist` metres of a ray that starts
+// `over_first` metres above the pool's surface and ends `over_last` above it,
+// its height over the surface linear between: even under the surface, where
+// an exponential would thicken without end down a deep gully, and thinning
+// above it.
+fn pool_depth_between(density: f32, falloff: f32, over_first: f32, over_last: f32, dist: f32) -> f32 {
+    if over_first <= 0.0 && over_last <= 0.0 {
+        return density * dist;
+    }
+    let climb = (over_last - over_first) / max(dist, 1e-4);
+    if over_first >= 0.0 && over_last >= 0.0 {
+        return layer_depth(density, falloff, 0.0, over_first, dist, climb);
+    }
+    let crossing = dist * over_first / (over_first - over_last);
+    if over_first < 0.0 {
+        return density * crossing + layer_depth(density, falloff, 0.0, 0.0, dist - crossing, climb);
+    }
+    return layer_depth(density, falloff, 0.0, over_first, crossing, climb) + density * (dist - crossing);
+}
+
+// The pool's surface height and the mist's share at `world_xz`, inside the map.
+fn pool_at(fog: HeightFog, pool: texture_2d<f32>, pool_sampler: sampler, world_xz: vec2<f32>) -> vec2<f32> {
+    // Texel centres hold the edges, whatever the sampler does past them.
+    let edge = 0.5 / vec2<f32>(textureDimensions(pool));
+    let uv = clamp(world_xz * fog.pool_inv_size + 0.5, edge, 1.0 - edge);
+    return textureSampleLevel(pool, pool_sampler, uv, 0.0).rg;
+}
+
+// A pooled mist's optical depth along `dist` metres from `origin` toward
+// `dir`, the pool read at `steps` points: the two ends of the stretch over the
+// map and evenly between, the surface taken as straight from each to the next;
+// one point reads the middle and takes the surface as level. Straight, not
+// stepped: a ray that ends on a mountainside would otherwise run its last
+// stretch under that mountain's surface, high above the valley it's crossing,
+// and come out solid white.
+fn pooled_mist(
+    fog: HeightFog,
+    pool: texture_2d<f32>,
+    pool_sampler: sampler,
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    dist: f32,
+    steps: u32,
+) -> f32 {
+    // The stretch of the ray over the map.
+    let extent = 0.5 / fog.pool_inv_size;
+    var t_in = 0.0;
+    var t_out = dist;
+    let across = vec2<f32>(dir.x, dir.z);
+    let start = vec2<f32>(origin.x, origin.z);
+    for (var axis = 0; axis < 2; axis++) {
+        if abs(across[axis]) < 1e-6 {
+            if abs(start[axis]) > extent[axis] {
+                return 0.0;
+            }
+        } else {
+            let a = (-extent[axis] - start[axis]) / across[axis];
+            let b = (extent[axis] - start[axis]) / across[axis];
+            t_in = max(t_in, min(a, b));
+            t_out = min(t_out, max(a, b));
+        }
+    }
+    if t_out <= t_in {
+        return 0.0;
+    }
+    if steps <= 1u {
+        let middle = origin + dir * (t_in + t_out) * 0.5;
+        let pooled = pool_at(fog, pool, pool_sampler, middle.xz);
+        let over = origin.y + dir.y * t_in - pooled.x;
+        return pool_depth_between(fog.density * pooled.y, fog.falloff, over, over + dir.y * (t_out - t_in), t_out - t_in);
+    }
+    let spacing = (t_out - t_in) / f32(steps - 1u);
+    var before = pool_at(fog, pool, pool_sampler, (origin + dir * t_in).xz);
+    var over_before = origin.y + dir.y * t_in - before.x;
+    var depth = 0.0;
+    for (var i = 1u; i < steps; i++) {
+        let t = t_in + spacing * f32(i);
+        let here = pool_at(fog, pool, pool_sampler, (origin + dir * t).xz);
+        let over = origin.y + dir.y * t - here.x;
+        depth += pool_depth_between(fog.density * 0.5 * (before.y + here.y), fog.falloff, over_before, over, spacing);
+        before = here;
+        over_before = over;
+    }
+    return depth;
+}
+
+// `height_fog_layers` with the mist's pool to read: every layer, pooled or not.
+fn fog_layers(
+    fog: HeightFog,
+    pool: texture_2d<f32>,
+    pool_sampler: sampler,
+    cam_pos: vec3<f32>,
+    world_pos: vec3<f32>,
+) -> vec3<f32> {
+    var layers = height_fog_layers(fog, cam_pos, world_pos);
+    if mist_pooled(fog) && fog.density > 0.0 {
+        let ray = world_pos - cam_pos;
+        let d = length(ray);
+        let dir = ray / max(d, 1e-4);
+        let skipped = min(fog.start, d);
+        let dist = min(d - skipped, fog.max_distance);
+        layers.x = pooled_mist(fog, pool, pool_sampler, cam_pos + dir * skipped, dir, dist, fog.pool_steps);
+    }
+    return layers;
 }
 
 // `layers`' optical depth in green, the channel visibility is quoted for.
@@ -195,7 +313,7 @@ fn fog_shadow_margin(
 
 // The share of the fog's light between cam_pos and world_pos that the sun
 // reaches, from the fog shadow volume, in green, the channel visibility is
-// quoted for. The volume is centred on the viewer and read as if on cam_pos:
+// quoted for. `layers` are the ray's, from `fog_layers` or `height_fog_layers`. The volume is centred on the viewer and read as if on cam_pos:
 // an eye's few centimetres from it don't show in fog that starts metres away.
 // `volume_sampler` must be linear and repeat in x. 1 with no volume: without
 // one, the fog's parameters carry the terrain's shade as a whole
@@ -207,6 +325,7 @@ fn fog_sunlit_share(
     params: SunShadowParams,
     cam_pos: vec3<f32>,
     world_pos: vec3<f32>,
+    layers: vec3<f32>,
 ) -> f32 {
     if fog.shadowed == 0u || params.valid < 0.5 {
         return 1.0;
@@ -216,8 +335,7 @@ fn fog_sunlit_share(
     let dir = ray / max(d, 1e-4);
     let skipped = min(fog.start, d);
     let dist = min(d - skipped, fog.max_distance);
-    let start = cam_pos + dir * skipped;
-    let total = 1.0 - exp(-green_depth(fog, layers_along(fog, start.y, dist, dir.y)));
+    let total = 1.0 - exp(-green_depth(fog, layers));
     if total <= 1e-6 {
         return 1.0;
     }
@@ -244,6 +362,30 @@ fn apply_height_fog(
     return apply_height_fog_lit(fog, color, cam_pos, world_pos, exposure, 1.0);
 }
 
+// `apply_height_fog_lit` through `layers` already worked out for the ray
+// (`fog_layers`).
+fn apply_fog_layers(
+    fog: HeightFog,
+    layers: vec3<f32>,
+    color: vec3<f32>,
+    cam_pos: vec3<f32>,
+    world_pos: vec3<f32>,
+    exposure: f32,
+    sunlit: f32,
+) -> vec3<f32> {
+    // Beer-Lambert per channel: what's behind the fog fades, and what the fog
+    // scatters toward the eye takes its place in the same measure.
+    let mist = layers.x * fog.extinction;
+    let haze = layers.y * fog.molecule_extinction + vec3<f32>(layers.z);
+    let depth = mist + haze;
+    let transmittance = exp(-depth);
+    let cos_sun = dot(normalize(world_pos - cam_pos), fog.sun_direction);
+    // Each layer lends the ray its light in proportion to the depth it adds.
+    let scattered = (mist * mist_light(fog, cos_sun, sunlit) + haze * haze_light(fog, cos_sun, sunlit))
+        / max(depth, vec3<f32>(1e-30));
+    return color * transmittance + scattered * exposure * (1.0 - transmittance);
+}
+
 // `apply_height_fog` with `sunlit` of the fog reached by the sun
 // (`fog_sunlit_share`): the rest keeps only the sky's light.
 fn apply_height_fog_lit(
@@ -254,16 +396,6 @@ fn apply_height_fog_lit(
     exposure: f32,
     sunlit: f32,
 ) -> vec3<f32> {
-    // Beer-Lambert per channel: what's behind the fog fades, and what the fog
-    // scatters toward the eye takes its place in the same measure.
     let layers = height_fog_layers(fog, cam_pos, world_pos);
-    let mist = layers.x * fog.extinction;
-    let haze = layers.y * fog.molecule_extinction + vec3<f32>(layers.z);
-    let depth = mist + haze;
-    let transmittance = exp(-depth);
-    let cos_sun = dot(normalize(world_pos - cam_pos), fog.sun_direction);
-    // Each layer lends the ray its light in proportion to the depth it adds.
-    let scattered = (mist * mist_light(fog, cos_sun, sunlit) + haze * haze_light(fog, cos_sun, sunlit))
-        / max(depth, vec3<f32>(1e-30));
-    return color * transmittance + scattered * exposure * (1.0 - transmittance);
+    return apply_fog_layers(fog, layers, color, cam_pos, world_pos, exposure, sunlit);
 }

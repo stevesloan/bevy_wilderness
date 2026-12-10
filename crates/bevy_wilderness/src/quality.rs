@@ -160,15 +160,16 @@ pub(crate) fn apply_terrain_fog(
     fog: Res<TerrainFog>,
     eye: Res<crate::EyeSunlight>,
     mist: Res<crate::MistSunlight>,
+    pool: Res<crate::MistPoolMap>,
     mut inline_fog: ResMut<InlineFog>,
     mut materials: ResMut<Assets<ExtendedMaterial<StandardMaterial, GridMaterial>>>,
 ) {
-    if !fog.is_changed() && !eye.is_changed() && !mist.is_changed() {
+    if !fog.is_changed() && !eye.is_changed() && !mist.is_changed() && !pool.is_changed() {
         return;
     }
     let params = match fog.0.shadow {
-        Some(_) => HeightFogParams::from(&fog.0),
-        None => HeightFogParams::from(&fog.0.seen_from(eye.0, mist.0)),
+        Some(_) => HeightFogParams::pooled(&fog.0, pool.surface()),
+        None => HeightFogParams::pooled(&fog.0.seen_from(eye.0, mist.0), pool.surface()),
     };
     if !fog.is_changed() && inline_fog.0 == params {
         return;

@@ -749,12 +749,13 @@ pub(crate) fn init_clipmaps(
     mut materials: ResMut<Assets<ExtendedMaterial<StandardMaterial, GridMaterial>>>,
     fog: Res<TerrainFog>,
     fog_shadow: Res<crate::FogShadowVolume>,
+    mist_pool: Res<crate::MistPoolMap>,
     quality: Res<TerrainQuality>,
     clipmaps: Query<(Entity, &Clipmap), Added<Clipmap>>,
 ) {
     // Born with the current inline fog so terrain spawned after startup (when
     // `apply_terrain_quality` won't re-fire) still matches the active tier.
-    let initial_fog = HeightFogParams::from(&fog.0);
+    let initial_fog = HeightFogParams::pooled(&fog.0, mist_pool.surface());
     for (entity, clipmap) in clipmaps {
         let parts = build_clipmap_parts(&mut meshes, clipmap.half_width);
 
@@ -824,6 +825,7 @@ pub(crate) fn init_clipmaps(
                     sun_shadow_field: rvt_sun_shadow.clone(),
                     baked_light: Handle::default(),
                     fog_shadow_volume: fog_shadow.image.clone(),
+                    mist_pool: mist_pool.image.clone(),
                     dev: {
                         let (holes, hole_count) = HoleBuffer::pack(&clipmap.holes);
                         DevParams {
@@ -1254,6 +1256,26 @@ pub(crate) fn sync_fog_shadow_volume(
         for handle in [&mats.solid, &mats.wireframe] {
             if let Some(mut material) = materials.get_mut(handle) {
                 material.extension.fog_shadow_volume = volume.image.clone();
+            }
+        }
+    }
+}
+
+/// Point the terrain's materials at the current
+/// [`MistPoolMap`](crate::MistPoolMap), whose image is replaced when the pool
+/// changes.
+pub(crate) fn sync_mist_pool(
+    pool: Res<crate::MistPoolMap>,
+    clipmaps: Query<&ClipmapMaterials>,
+    mut materials: ResMut<Assets<ExtendedMaterial<StandardMaterial, GridMaterial>>>,
+) {
+    if !pool.is_changed() {
+        return;
+    }
+    for mats in &clipmaps {
+        for handle in [&mats.solid, &mats.wireframe] {
+            if let Some(mut material) = materials.get_mut(handle) {
+                material.extension.mist_pool = pool.image.clone();
             }
         }
     }

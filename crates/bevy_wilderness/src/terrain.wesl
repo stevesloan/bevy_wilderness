@@ -30,7 +30,7 @@ import bevy_pbr::light_probe::environment_map;
 
 // Shared with every other material that fogs itself.
 @if(WILDERNESS_SHADE)
-import bevy_wilderness::fog_functions::{HeightFog, apply_height_fog_lit, fog_sunlit_share};
+import bevy_wilderness::fog_functions::{HeightFog, apply_fog_layers, fog_layers, fog_sunlit_share};
 // The Simple path's own: it skips `main_pass_post_lighting_processing`.
 @if(TONEMAP_IN_SHADER) import bevy_core_pipeline::tonemapping::tone_mapping;
 
@@ -74,6 +74,8 @@ import bevy_pbr::deferred::functions::deferred_output;
 // The fog shadow volume (see `fog_functions.wesl`), sampled with 122: the
 // shader keeps the two axes that mustn't wrap on texel centres.
 @group(constants::MATERIAL_BIND_GROUP) @binding(134) var fog_shadow_volume: texture_3d<f32>;
+// The mist's pool (`mist_pool.rs`), sampled with 122.
+@group(constants::MATERIAL_BIND_GROUP) @binding(135) var mist_pool: texture_2d<f32>;
 // Matches `BakedRegionGpu`: world = min xz, max xz; color = atlas UV min, max;
 // direction.xy = its tile's UV min, the same size as `color`'s.
 struct BakedRegion {
@@ -167,6 +169,8 @@ fn fog_copy() -> HeightFog {
         fog.haze_back,
         fog.haze_glow,
         fog.haze_glow_width,
+        fog.pool_inv_size,
+        fog.pool_steps,
     );
 }
 
@@ -639,8 +643,9 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
     var color = view.exposure * (direct + indirect) + emissive;
     if fog.density + fog.molecule_density + fog.aerosol_density > 0.0 {
         let fog_now = fog_copy();
-        let sunlit = fog_sunlit_share(fog_now, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz);
-        color = apply_height_fog_lit(fog_now, color, view.world_position, in.world_position.xyz, view.exposure, sunlit);
+        let layers = fog_layers(fog_now, mist_pool, vt_sampler, view.world_position, in.world_position.xyz);
+        let sunlit = fog_sunlit_share(fog_now, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, layers);
+        color = apply_fog_layers(fog_now, layers, color, view.world_position, in.world_position.xyz, view.exposure, sunlit);
     }
     return vec4<f32>(color, base_color.a);
 }
@@ -1021,8 +1026,9 @@ fn fragment(
         var simple_color = simple_lit * view.exposure;
         if fog.density + fog.molecule_density + fog.aerosol_density > 0.0 {
             let simple_fog = fog_copy();
-            let simple_sunlit = fog_sunlit_share(simple_fog, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz);
-            simple_color = apply_height_fog_lit(simple_fog, simple_color, view.world_position, in.world_position.xyz, view.exposure, simple_sunlit);
+            let simple_layers = fog_layers(simple_fog, mist_pool, vt_sampler, view.world_position, in.world_position.xyz);
+            let simple_sunlit = fog_sunlit_share(simple_fog, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, simple_layers);
+            simple_color = apply_fog_layers(simple_fog, simple_layers, simple_color, view.world_position, in.world_position.xyz, view.exposure, simple_sunlit);
         }
         var simple_out: FragmentOutput;
         simple_out.color = vec4<f32>(simple_color, 1.0);

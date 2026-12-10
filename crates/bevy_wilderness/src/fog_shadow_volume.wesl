@@ -5,8 +5,8 @@
 // carried between passes in `carried`.
 
 import bevy_wilderness::fog_functions::{
-    HeightFog, fog_shadow_margin, green_depth, layers_along, sunlit_between, shadow_volume_direction,
-    shadow_volume_reach,
+    HeightFog, fog_shadow_margin, green_depth, layers_along, mist_pooled, pooled_mist, sunlit_between,
+    shadow_volume_direction, shadow_volume_reach,
 };
 import bevy_wilderness::sun_shadow::SunShadowParams;
 
@@ -23,7 +23,10 @@ struct Bake {
 @group(0) @binding(0) var<uniform> bake: Bake;
 @group(0) @binding(1) var field: texture_2d<f32>;
 @group(0) @binding(2) var field_sampler: sampler;
-// The slice before: r the share so far, g the shadow margin where it ended.
+// The mist's pool (`mist_pool.rs`), read with the field's sampler.
+@group(0) @binding(3) var mist_pool: texture_2d<f32>;
+// The slice before: r the share so far, g the shadow margin where it ended, b
+// a pooled mist's optical depth to there.
 @group(1) @binding(0) var carried: texture_2d<f32>;
 
 // A point under the ground takes its column's margin at the surface
@@ -70,6 +73,8 @@ fn fragment(@builtin(position) position: vec4<f32>) -> Slice {
         bake.fog.haze_back,
         bake.fog.haze_glow,
         bake.fog.haze_glow_width,
+        bake.fog.pool_inv_size,
+        bake.fog.pool_steps,
     );
     let shadow = SunShadowParams(
         bake.shadow.inv_world_size,
@@ -89,25 +94,36 @@ fn fragment(@builtin(position) position: vec4<f32>) -> Slice {
     var before = reach * near * near;
     var shaded = 0.0;
     var margin_before = 0.0;
+    var pooled_before = 0.0;
     if bake.slice == 1u {
         margin_before = margin_at(shadow, start);
     } else {
         let previous = textureLoad(carried, vec2<i32>(cell), 0);
         shaded = previous.r;
         margin_before = previous.g;
+        pooled_before = previous.b;
     }
+    let pooled = mist_pooled(fog) && fog.density > 0.0;
     for (var i = 1u; i <= bake.steps; i++) {
         let w = mix(near, far, f32(i) / f32(bake.steps));
         let end = reach * w * w;
         let margin = margin_at(shadow, start + dir * end);
         // In closed form, not from a point: mist is a thin layer, which a
         // stretch's middle can miss.
-        let depth = green_depth(fog, layers_along(fog, start.y, before, dir.y));
+        var depth = green_depth(fog, layers_along(fog, start.y, before, dir.y));
         let origin_y = start.y + dir.y * before;
-        let stretch = green_depth(fog, layers_along(fog, origin_y, end - before, dir.y));
+        var stretch = green_depth(fog, layers_along(fog, origin_y, end - before, dir.y));
+        if pooled {
+            // A pool has no closed form from the start: carried, a stretch at
+            // a time.
+            let mist = pooled_mist(fog, mist_pool, field_sampler, start + dir * before, dir, end - before, 1u);
+            depth += pooled_before * fog.extinction.y;
+            stretch += mist * fog.extinction.y;
+            pooled_before += mist;
+        }
         shaded += exp(-depth) * (1.0 - exp(-stretch)) * (1.0 - sunlit_between(margin_before, margin));
         before = end;
         margin_before = margin;
     }
-    return Slice(vec4<f32>(shaded, 0.0, 0.0, 1.0), vec4<f32>(shaded, margin_before, 0.0, 1.0));
+    return Slice(vec4<f32>(shaded, 0.0, 0.0, 1.0), vec4<f32>(shaded, margin_before, pooled_before, 1.0));
 }

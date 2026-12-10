@@ -19,7 +19,7 @@
 use bevy::prelude::*;
 
 use crate::heightfield::Heightfield;
-use crate::{Clipmap, FogShadowViewer, TerrainFog};
+use crate::{Clipmap, FogShadowViewer, MistPool, MistPoolMap, PoolSurface, TerrainFog};
 
 /// Columns of mist across the terrain, each way.
 const CELLS: usize = 64;
@@ -56,6 +56,7 @@ struct Source {
     max: f32,
     base_height: f32,
     falloff: f32,
+    pool: Option<MistPool>,
 }
 
 /// Each column's mist and the part of it in the sun, over the whole terrain.
@@ -68,14 +69,17 @@ pub(crate) struct Shade {
 }
 
 impl Shade {
-    fn new(field: &Heightfield, source: Source, to_sun: Vec3) -> Self {
+    /// `pool` is `source.pool`'s surface.
+    fn new(field: &Heightfield, source: Source, pool: Option<&PoolSurface>, to_sun: Vec3) -> Self {
         let half_extent = field.half_extent();
         let cell = half_extent * 2.0 / CELLS as f32;
-        // Mist above `height`, as a share of a column standing on `base_height`.
-        let above = |height: f32| {
-            (-source.falloff * (height - source.base_height))
+        // Mist above `height` over `at`, as a share of a column standing on
+        // `base_height`, or in the pool.
+        let above = |at: Vec2, height: f32| match pool {
+            Some(pool) => pool.density(at, height, source.falloff),
+            None => (-source.falloff * (height - source.base_height))
                 .clamp(-60.0, 60.0)
-                .exp()
+                .exp(),
         };
         let across = Vec2::new(to_sun.x, to_sun.z);
         let flat = across.length();
@@ -85,7 +89,7 @@ impl Shade {
             for column in 0..CELLS {
                 let at = -half_extent + (Vec2::new(column as f32, row as f32) + 0.5) * cell;
                 let ground = field.height(at);
-                let mist = above(ground);
+                let mist = above(at, ground);
                 let sunlit = if to_sun.y <= 0.0 {
                     0.0
                 } else if flat < 1e-4 {
@@ -106,7 +110,7 @@ impl Shade {
                         ceiling = ceiling.max(field.height(point) - distance * rise);
                         distance += step;
                     }
-                    above(ceiling)
+                    above(at, ceiling)
                 };
                 columns.push([mist, sunlit]);
             }
@@ -150,6 +154,7 @@ pub(crate) fn update_mist_sunlight(
     mut shade: Local<Option<Shade>>,
     mut last: Local<Option<Vec3>>,
     mut mist: ResMut<MistSunlight>,
+    pool: Res<MistPoolMap>,
 ) {
     let edited = image_events.read().any(|event| {
         shade
@@ -159,8 +164,14 @@ pub(crate) fn update_mist_sunlight(
     if edited {
         *shade = None;
     }
-    // A mist with no falloff has no top for a shadow to reach.
-    if fog.0.shadow.is_some() || fog.0.density <= 0.0 || fog.0.falloff <= 0.0 {
+    let surface = fog.0.pool.and(pool.surface());
+    // A mist with no falloff has no top for a shadow to reach, and a pool with
+    // no map yet has no mist.
+    if fog.0.shadow.is_some()
+        || fog.0.density <= 0.0
+        || fog.0.falloff <= 0.0
+        || fog.0.pool.is_some() != surface.is_some()
+    {
         *last = None;
         mist.set_if_neq(MistSunlight(1.0));
         return;
@@ -190,6 +201,7 @@ pub(crate) fn update_mist_sunlight(
             max: clipmap.max,
             base_height: fog.0.base_height,
             falloff: fog.0.falloff,
+            pool: fog.0.pool,
         };
         Some((field, source))
     });
@@ -199,11 +211,12 @@ pub(crate) fn update_mist_sunlight(
         mist.set_if_neq(MistSunlight(1.0));
         return;
     };
-    let current = shade.as_ref().is_some_and(|shade| {
-        shade.source == source && shade.to_sun.angle_between(to_sun) < RECHECK_ANGLE
-    });
+    let current = !pool.is_changed()
+        && shade.as_ref().is_some_and(|shade| {
+            shade.source == source && shade.to_sun.angle_between(to_sun) < RECHECK_ANGLE
+        });
     if !current {
-        *shade = Some(Shade::new(&field, source, to_sun));
+        *shade = Some(Shade::new(&field, source, surface, to_sun));
         *last = None;
     }
     if last.is_some_and(|was_at| at.distance(was_at) < RECHECK) {
@@ -257,8 +270,9 @@ mod tests {
             max: 100.0,
             base_height: 0.0,
             falloff: std::f32::consts::LN_10 / 10.0,
+            pool: None,
         };
-        Shade::new(&field, source, to_sun)
+        Shade::new(&field, source, None, to_sun)
     }
 
     #[test]

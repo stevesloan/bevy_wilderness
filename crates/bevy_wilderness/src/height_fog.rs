@@ -6,7 +6,7 @@
 
 use bevy::{
     color::{Color, ColorToComponents},
-    math::Vec3,
+    math::{Vec2, Vec3},
     reflect::Reflect,
     render::render_resource::ShaderType,
 };
@@ -25,7 +25,7 @@ pub struct HeightFog {
     pub color: Color,
     /// Mist's density at `base_height`. 0 for none.
     pub density: f32,
-    /// World-Y both layers are measured from.
+    /// World-Y every layer is measured from; the mist isn't, with a `pool`.
     pub base_height: f32,
     /// 1/m: how fast density drops with altitude (bigger = a thinner layer that
     /// pools in deep valleys; smaller = mist climbs higher up the slopes).
@@ -83,6 +83,19 @@ pub struct HeightFog {
     /// the colour of however much of it is, but a shaft across lit air doesn't
     /// show, nor one bank of mist lit beside another shaded.
     pub shadow: Option<crate::FogShadowSize>,
+    /// Pools the mist in the terrain's gullies and leaves `base_height` to the
+    /// haze: `density` is the pool's, even under its surface, and `falloff`
+    /// thins it above. One level for the whole world drowns whatever lies
+    /// under it, which a level with high and low ground can't avoid. Needs a
+    /// clipmap whose heightmap is on the CPU; there's no mist until then, nor
+    /// past the heightmap. Materials that fog themselves without
+    /// [`MistPoolMap`](crate::MistPoolMap) get none.
+    pub pool: Option<crate::MistPool>,
+    /// Points along a sight line the pool is read at, its two ends and evenly
+    /// between: a texture fetch each, per fogged pixel. The pool's surface is
+    /// taken as straight from one to the next, so two can't tell a valley
+    /// between the eye and a hillside from level ground: at least 3.
+    pub pool_steps: u32,
 }
 
 impl HeightFog {
@@ -139,6 +152,8 @@ impl Default for HeightFog {
             haze_back: Vec3::ZERO,
             haze_glow: Vec3::ZERO,
             haze_glow_width: Vec3::ZERO,
+            pool: None,
+            pool_steps: 4,
         }
     }
 }
@@ -166,6 +181,28 @@ pub struct HeightFogParams {
     haze_back: Vec3,
     haze_glow: Vec3,
     haze_glow_width: Vec3,
+    pool_inv_size: Vec2,
+    pool_steps: u32,
+}
+
+impl HeightFogParams {
+    /// `fog` with its mist pooled over `pool`, if it asks for one: without the
+    /// map there's no mist at all.
+    pub fn pooled(fog: &HeightFog, pool: Option<&crate::PoolSurface>) -> Self {
+        let mut params = Self::from(fog);
+        if fog.pool.is_some() {
+            match pool {
+                Some(pool) => params.pool_inv_size = pool.inv_size(),
+                None => params.density = 0.0,
+            }
+        }
+        params
+    }
+
+    /// Whether the mist is pooled: [`MistPoolMap`](crate::MistPoolMap) is read.
+    pub fn is_pooled(&self) -> bool {
+        self.pool_inv_size.x > 0.0
+    }
 }
 
 impl HeightFogParams {
@@ -192,10 +229,13 @@ impl HeightFogParams {
             haze_back: Vec3::ZERO,
             haze_glow: Vec3::ZERO,
             haze_glow_width: Vec3::ZERO,
+            pool_inv_size: Vec2::ZERO,
+            pool_steps: 0,
         }
     }
 }
 
+/// Unpooled: [`HeightFogParams::pooled`] takes the pool's map.
 impl From<&HeightFog> for HeightFogParams {
     fn from(fog: &HeightFog) -> Self {
         Self {
@@ -220,6 +260,8 @@ impl From<&HeightFog> for HeightFogParams {
             haze_glow: fog.haze_glow,
             // Below 1, where the glow's peak would be infinite.
             haze_glow_width: fog.haze_glow_width.clamp(Vec3::ZERO, Vec3::splat(0.99)),
+            pool_inv_size: Vec2::ZERO,
+            pool_steps: fog.pool_steps.clamp(1, 16),
         }
     }
 }

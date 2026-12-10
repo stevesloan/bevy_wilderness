@@ -9,6 +9,7 @@ mod fog_shadow;
 mod height_fog;
 mod height_mips;
 mod heightfield;
+mod mist_pool;
 mod mist_sun;
 mod holes;
 mod material;
@@ -35,6 +36,7 @@ pub use holes::{HoleShape, MAX_HOLES};
 /// that must stay in sync with the shaders (docs/architecture.md).
 #[cfg(feature = "editing")]
 pub use heightfield::Heightfield;
+pub use mist_pool::{MistPool, MistPoolMap, PoolSurface};
 pub use mist_sun::MistSunlight;
 pub use quality::{InlineFog, TerrainDebugView, TerrainFog, TerrainQuality, TerrainShading};
 pub use sun_shadow::{SunShadowParams, TerrainSunShadow};
@@ -69,6 +71,7 @@ impl Plugin for ClipmapPlugin {
             .add_plugins(vt_render::VtRenderPlugin)
             .add_plugins(fog_shadow::FogShadowPlugin)
             .init_resource::<TerrainFog>()
+            .init_resource::<MistPoolMap>()
             .init_resource::<TerrainQuality>()
             .init_resource::<InlineFog>()
             .init_resource::<EyeSunlight>()
@@ -97,6 +100,13 @@ impl Plugin for ClipmapPlugin {
             .add_systems(
                 Update,
                 (
+                    mist_pool::update_mist_pool,
+                    clipmap::sync_mist_pool.after(mist_pool::update_mist_pool),
+                ),
+            )
+            .add_systems(
+                Update,
+                (
                     update_grids,
                     clipmap::assemble_surround.before(init_rvt).before(vt::update_vt),
                     height_mips::sync_height_source,
@@ -112,10 +122,11 @@ impl Plugin for ClipmapPlugin {
                     vt::update_vt.after(drive_rvt_bake),
                     vt::mark_clipmap_ready.after(vt::update_vt),
                     quality::apply_terrain_fog
+                        .after(mist_pool::update_mist_pool)
                         .after(eye_sun::update_eye_sunlight)
                         .after(mist_sun::update_mist_sunlight),
                     eye_sun::update_eye_sunlight,
-                    mist_sun::update_mist_sunlight,
+                    mist_sun::update_mist_sunlight.after(mist_pool::update_mist_pool),
                     quality::apply_terrain_debug_view,
                     quality::apply_terrain_shading,
                     warn_unbaked_terrain,

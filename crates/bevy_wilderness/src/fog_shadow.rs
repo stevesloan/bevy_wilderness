@@ -42,7 +42,7 @@ use crate::{HeightFogParams, SunShadowParams, TerrainFog, TerrainSunShadow};
 
 const VOLUME_FORMAT: TextureFormat = TextureFormat::R16Float;
 /// 32 bits: slices add to it one after another, and each one's share is small.
-const CARRIED_FORMAT: TextureFormat = TextureFormat::Rg32Float;
+const CARRIED_FORMAT: TextureFormat = TextureFormat::Rgba32Float;
 /// Metres the viewer moves before the volume is filled again. Fog starts
 /// metres from the eye, so this much is under a texel of it.
 const REFILL_DISTANCE: f32 = 0.05;
@@ -180,6 +180,7 @@ impl Plugin for FogShadowPlugin {
 struct Fill {
     volume: AssetId<Image>,
     field: AssetId<Image>,
+    pool: AssetId<Image>,
     shadow: SunShadowParams,
     fog: HeightFogParams,
     center: Vec3,
@@ -206,6 +207,7 @@ fn extract_wanted(
     volume: Extract<Res<FogShadowVolume>>,
     fog: Extract<Res<TerrainFog>>,
     // Only the first clipmap's field: a material binds one volume.
+    pool: Extract<Res<crate::MistPoolMap>>,
     fields: Extract<Query<&TerrainSunShadow>>,
     viewers: Extract<Query<&GlobalTransform, With<FogShadowViewer>>>,
     cameras: Extract<Query<(&GlobalTransform, &Camera), With<Camera3d>>>,
@@ -224,8 +226,9 @@ fn extract_wanted(
         (foggy && field.params.valid >= 0.5 && volume.size == size.extent()).then_some(Fill {
             volume: volume.image.id(),
             field: field.field.id(),
+            pool: pool.image.id(),
             shadow: field.params,
-            fog: HeightFogParams::from(&fog.0),
+            fog: HeightFogParams::pooled(&fog.0, pool.surface()),
             center: center?.translation(),
             size: volume.size,
             steps: size.steps.max(1),
@@ -264,6 +267,7 @@ fn init_pipeline(
                 uniform_buffer::<BakeUniform>(true),
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
+                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
     );
@@ -336,9 +340,12 @@ fn fill_volume(
     {
         return;
     }
-    let (Some(pipeline), Some(volume), Some(field)) =
-        (pipeline, images.get(fill.volume), images.get(fill.field))
-    else {
+    let (Some(pipeline), Some(volume), Some(field), Some(pool)) = (
+        pipeline,
+        images.get(fill.volume),
+        images.get(fill.field),
+        images.get(fill.pool),
+    ) else {
         return;
     };
     let Some(render_pipeline) = pipeline_cache.get_render_pipeline(pipeline.id) else {
@@ -399,7 +406,12 @@ fn fill_volume(
     let scene_group = render_device.create_bind_group(
         "fog_shadow_volume_scene",
         &pipeline_cache.get_bind_group_layout(&pipeline.scene_layout),
-        &BindGroupEntries::sequential((slice_binding, &field.texture_view, &field.sampler)),
+        &BindGroupEntries::sequential((
+            slice_binding,
+            &field.texture_view,
+            &field.sampler,
+            &pool.texture_view,
+        )),
     );
     let carried_layout = pipeline_cache.get_bind_group_layout(&pipeline.carried_layout);
     let carried_groups = [0, 1].map(|index| {
