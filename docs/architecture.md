@@ -92,10 +92,13 @@ bake (an edit) and the terrain lights itself again. The crate never bakes it.
 
 **Resources.** `TerrainQuality` (performance profile, §9), `TerrainFog` (the
 fog *look*), `InlineFog` (the fog's params for your own shaders),
+`FogShadowVolume` (the terrain's shadow in the fog), `MistPoolMap` (the surface
+a pooled mist fills to, §9),
 `TerrainDebugView` (what the terrain's fragment shader outputs, §8).
 
 **Other.** `TerrainLayer`, `SlopeRule`, `HeightRule`, `CavityRule`, `DetailConfig`,
-`HoleShape`, `MAX_HOLES` (24), `HeightFog`/`HeightFogParams`, `SunShadowParams`,
+`HoleShape`, `MAX_HOLES` (24), `HeightFog`/`HeightFogParams`, `MistPool`,
+`PoolSurface`, `SunShadowParams`,
 `load_terrain_array`, `build_terrain_array`.
 
 **Features.**
@@ -198,6 +201,8 @@ one solid + one wireframe instance per clipmap, shared by all rings.
 | 129 | `DetailParams` |
 | 132 | sun shadow-ceiling field (§7), sampled with 122 |
 | 133 | `TerrainBakedLight` atlas, sampled with 122; its regions ride in `DevParams` |
+| 134 | `FogShadowVolume` (3D), sampled with 122 |
+| 135 | `MistPoolMap`, sampled with 122 |
 
 `flags`: bit 0 wireframe · 1 unused · 2 single-layer detail ·
 3 looping · 4 clay · 5 stamp preview · 6 stamp mask-weighted · 7 surround.
@@ -459,6 +464,14 @@ warns unless a re-bake is queued.
 (`fog_functions.wesl`), per pixel in the terrain's shader with no pass of its
 own, so flatscreen and VR match and MSAA stays free. Your own materials use it
 through `InlineFog`. Set `HeightFog.max_distance` = camera `far`.
+
+**Pooled mist.** With `HeightFog::pool`, `mist_pool.rs` smooths the clipmap's
+heightmap on the CPU into a 256² map (Rg16Float: the surface's height, the
+mist's share, fading to 0 at the edge) when the heightmap or the pool changes,
+and `HeightFogParams::pooled` points the uniform at it. `fog_layers` reads it at
+`pool_steps` points along the sight line and takes the surface as straight
+between them; the volume's fill carries the pool's depth from slice to slice,
+and `MistSunlight` weighs its columns by it.
 
 **Heightmaps.** R16Unorm KTX2 is the master format. 16-bit PNGs decode as
 `R16Uint`; `retag_png_heightmaps` relabels them `R16Unorm` in place (identical

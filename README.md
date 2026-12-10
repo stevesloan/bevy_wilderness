@@ -43,7 +43,7 @@ This is an adaptive LOD technique that allows us to render huge worlds for cheap
   vertex shader, with no `discard`, so early-Z survives on tiled GPUs. Visual
   only: cut the same shapes from your collider.
 - **Height fog** — mist and haze in two layers, glowing toward the sun, with
-  the terrain's shadow in it. One inline path for flatscreen and standalone VR.
+  the terrain's shadow in it. The mist can pool in the terrain's gullies. One inline path for flatscreen and standalone VR.
 - **Toroidal looping** — optionally tile the heightmap for seamless infinite terrain.
 - **Editable-terrain API** (`editing` feature) — a `RebakeRequested` re-bake
   trigger and the CPU `Heightfield` query, the hooks the terrain editor builds on.
@@ -132,6 +132,15 @@ it's the same on flatscreen and standalone VR and leaves MSAA free. Set the
 - **Physical units.** Colours are in cd/m² and sunlight in lux, so the camera's
   exposure applies to the fog like any other light.
 
+**Mist in the gullies.** One mist level for the whole world drowns whatever lies
+under it. With `HeightFog::pool` set to a `MistPool`, the mist is measured from the
+ground instead: the heightmap smoothed until dips of `gully_size` are gone, raised
+or lowered by `level`, is the surface it pools to, even under it and thinning by
+`falloff` above. The map (`MistPoolMap`) is made on the CPU from the clipmap's
+heightmap, so it needs the heightmap's data kept there; there's no mist past the
+heightmap. A sight line reads it at `pool_steps` points, a texture fetch each per
+fogged pixel; 3 is the least.
+
 **The terrain's shadow in the fog.** With `HeightFog::shadow` set to a
 `FogShadowSize`, the sun shadow field is marched once a frame into a world-aligned
 3D volume around the viewer (`FogShadowViewer`, or else the last active 3D camera).
@@ -146,7 +155,9 @@ air.
 `HeightFogParams` uniform copied from `InlineFog`, and call `apply_height_fog`
 before tonemapping. For the shadow too, bind `FogShadowVolume::image` as a 3D
 texture with its own sampler, and follow the handle: it's replaced when the
-volume's size changes.
+volume's size changes. For pooled mist, bind `MistPoolMap::image` (a 2D texture,
+linear sampler) and call `fog_layers`, then `apply_fog_layers`; follow its handle
+the same way. Without it a pooled mist is missing, and only the haze shows.
 
 ## Compatible Bevy versions
 
