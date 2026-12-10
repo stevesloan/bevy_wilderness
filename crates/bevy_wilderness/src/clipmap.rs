@@ -660,6 +660,55 @@ pub struct ClipmapReady;
 #[derive(Component)]
 pub struct RebakeRequested;
 
+/// Replace a [`Clipmap`]'s surround sun (`editing` feature), as after moving the
+/// sun: insert on the clipmap entity with one image per surround layer, as
+/// [`SurroundLayer::sun`] takes them. Once they have loaded, the surround's sun
+/// is built from them, the terrain's surface composited again, and this
+/// removed. Waits for the surround itself to be built first.
+#[cfg(feature = "editing")]
+#[derive(Component)]
+pub struct ReplaceSurroundSun(pub Vec<Handle<Image>>);
+
+#[cfg(feature = "editing")]
+pub(crate) fn replace_surround_sun(
+    mut images: ResMut<Assets<Image>>,
+    mut clipmaps: Query<(Entity, &Clipmap, &mut ClipmapSurround, &ReplaceSurroundSun)>,
+    mut commands: Commands,
+) {
+    for (entity, clipmap, mut bound, replace) in &mut clipmaps {
+        if bound.pending(clipmap) {
+            continue;
+        }
+        if !replace.0.iter().all(|handle| images.contains(handle)) {
+            continue;
+        }
+        commands.entity(entity).remove::<ReplaceSurroundSun>();
+        if !bound.active() {
+            continue;
+        }
+        if replace.0.len() != bound.params.count as usize {
+            warn!(
+                "terrain surround of {entity}: {} sun images for {} layers; the sun is unchanged",
+                replace.0.len(),
+                bound.params.count
+            );
+            continue;
+        }
+        let handles: Vec<&Handle<Image>> = replace.0.iter().collect();
+        match surround_array(&images, &handles, TextureFormat::R8Unorm, 1) {
+            Some(Ok(array)) => {
+                bound.sun = images.add(array);
+                bound.has_sun = true;
+                for handle in &replace.0 {
+                    images.remove(handle);
+                }
+            }
+            Some(Err(error)) => warn!("terrain surround of {entity}: the new sun is unusable: {error}"),
+            None => {}
+        }
+    }
+}
+
 /// Flip an `R16Uint` tag to `R16Unorm` in place. The two formats share a
 /// byte-identical texel layout — one 16-bit value per texel — differing only
 /// in how samplers interpret it, so this is a relabel, not a transcode.

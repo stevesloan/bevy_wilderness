@@ -67,6 +67,9 @@ fn fragment(@builtin(position) position: vec4<f32>) -> Slice {
         bake.fog.aerosol_density,
         bake.fog.aerosol_falloff,
         bake.fog.shadowed,
+        bake.fog.haze_back,
+        bake.fog.haze_glow,
+        bake.fog.haze_glow_width,
     );
     let shadow = SunShadowParams(
         bake.shadow.inv_world_size,

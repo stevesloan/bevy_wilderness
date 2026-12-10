@@ -38,18 +38,29 @@ pub struct HeightFog {
     pub extinction: Vec3,
     /// Metres from the eye with no fog in them.
     pub start: f32,
-    /// The sunlight reaching the fog, lux. Light scatters mostly onward, so fog
-    /// brightens toward the sun; `color` and `haze_color` carry what it scatters
-    /// evenly. Black for none.
+    /// The sunlight reaching the mist, lux. Light scatters mostly onward, so
+    /// mist brightens toward the sun; `color` carries what it scatters evenly.
+    /// Black for none.
     pub sun_color: Color,
     /// Unit, toward the sun.
     pub sun_direction: Vec3,
     /// Henyey-Greenstein's g: how much of that sunlight goes straight on, from
-    /// 0, evenly, toward 1. Droplets and aerosols sit around 0.8.
+    /// 0, evenly, toward 1. Droplets sit around 0.8.
     pub sun_forward: f32,
-    /// The light the haze, molecules and aerosols, scatters toward the eye, as
-    /// `color`: the sky's horizon, so distant terrain fades into it.
+    /// The light the haze, molecules and aerosols, scatters toward the eye in
+    /// every direction, as `color`. With `haze_back` and `haze_glow` it should
+    /// make the sky's horizon all the way round, so distant terrain fades into
+    /// the sky behind it.
     pub haze_color: Color,
+    /// The haze's sunlight past `haze_color` in a direction at cosine `c` from
+    /// the sun: `haze_back·c² + haze_glow·HG(c, haze_glow_width) / (1/4π)`,
+    /// per channel, Henyey-Greenstein's phase over its even share. The sun's,
+    /// so the fog's shadow takes it out. Linear, cd/m².
+    pub haze_back: Vec3,
+    /// See `haze_back`.
+    pub haze_glow: Vec3,
+    /// See `haze_back`: per channel, 0 to below 1.
+    pub haze_glow_width: Vec3,
     /// Molecules' density at `base_height`, a layer for distance at every
     /// altitude, which a `falloff` steep enough to pool in valleys can't give.
     /// They scatter close to evenly. 0 for none.
@@ -60,8 +71,7 @@ pub struct HeightFog {
     /// 1/m, as `falloff`, for the molecules. 0 is even through the air.
     pub molecule_falloff: f32,
     /// Aerosols' density at `base_height`, every channel alike: a layer nearer
-    /// the ground than the molecules', glowing strongly around the sun as the
-    /// mist does (`sun_forward`). 0 for none.
+    /// the ground than the molecules'. 0 for none.
     pub aerosol_density: f32,
     /// 1/m, as `falloff`, for the aerosols.
     pub aerosol_falloff: f32,
@@ -69,7 +79,7 @@ pub struct HeightFog {
     /// mist in a shaded valley loses the sun it can't see, and a ridge between
     /// the eye and the sun cuts a dark shaft into the haze. `None` shades the
     /// fog as a whole on the CPU instead ([`seen_from`](Self::seen_from)): the
-    /// glow toward the sun goes when the eye is in shade, and the mist takes
+    /// sun's light in the haze and the mist's glow go when the eye is in shade, and the mist takes
     /// the colour of however much of it is, but a shaft across lit air doesn't
     /// show, nor one bank of mist lit beside another shaded.
     pub shadow: Option<crate::FogShadowSize>,
@@ -84,7 +94,8 @@ impl HeightFog {
     /// The fog where the viewer gets `eye` of the sun
     /// ([`EyeSunlight`](crate::EyeSunlight)) and the mist around them `mist` of
     /// it ([`MistSunlight`](crate::MistSunlight)), for when there's no shadow
-    /// volume to shade it point by point. The sun's glow is scaled by `eye`,
+    /// volume to shade it point by point. The sun's glow and its part of the
+    /// haze are scaled by `eye`,
     /// and the sun's even share of the mist's colour by `mist`, as the shader
     /// does for shaded fog. The colour doesn't follow `eye`: the sun lights the
     /// mist alike from every side, so that would shift the fog's colour in
@@ -97,6 +108,8 @@ impl HeightFog {
         Self {
             color: Color::linear_rgb(color.x, color.y, color.z),
             sun_color: Color::linear_rgb(glow.x, glow.y, glow.z),
+            haze_back: self.haze_back * eye,
+            haze_glow: self.haze_glow * eye,
             ..self.clone()
         }
     }
@@ -123,6 +136,9 @@ impl Default for HeightFog {
             aerosol_density: 0.0,
             aerosol_falloff: 0.0,
             shadow: None,
+            haze_back: Vec3::ZERO,
+            haze_glow: Vec3::ZERO,
+            haze_glow_width: Vec3::ZERO,
         }
     }
 }
@@ -147,6 +163,9 @@ pub struct HeightFogParams {
     aerosol_density: f32,
     aerosol_falloff: f32,
     shadowed: u32,
+    haze_back: Vec3,
+    haze_glow: Vec3,
+    haze_glow_width: Vec3,
 }
 
 impl HeightFogParams {
@@ -170,6 +189,9 @@ impl HeightFogParams {
             aerosol_density: 0.0,
             aerosol_falloff: 0.0,
             shadowed: 0,
+            haze_back: Vec3::ZERO,
+            haze_glow: Vec3::ZERO,
+            haze_glow_width: Vec3::ZERO,
         }
     }
 }
@@ -194,6 +216,10 @@ impl From<&HeightFog> for HeightFogParams {
             aerosol_density: fog.aerosol_density,
             aerosol_falloff: fog.aerosol_falloff,
             shadowed: fog.shadow.is_some() as u32,
+            haze_back: fog.haze_back,
+            haze_glow: fog.haze_glow,
+            // Below 1, where the glow's peak would be infinite.
+            haze_glow_width: fog.haze_glow_width.clamp(Vec3::ZERO, Vec3::splat(0.99)),
         }
     }
 }

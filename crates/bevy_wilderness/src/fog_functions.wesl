@@ -14,7 +14,7 @@ struct HeightFog {
     falloff: f32,             // 1/m mist's density drop per altitude (bigger = thinner, pools in valleys)
     sun_direction: vec3<f32>, // unit, toward the sun
     max_distance: f32,        // saturation distance; also the distance used for sky pixels
-    haze_color: vec3<f32>,    // light the haze (molecules and aerosols) scatters toward the eye, cd/m²
+    haze_color: vec3<f32>,    // light the haze (molecules and aerosols) scatters toward the eye in every direction, cd/m²
     molecule_density: f32,    // molecules' density at base_height; 0 for none
     molecule_extinction: vec3<f32>, // molecules' density's share per channel
     molecule_falloff: f32,    // 1/m molecules' density drop per altitude
@@ -23,6 +23,9 @@ struct HeightFog {
     aerosol_density: f32,     // aerosols' density at base_height, every channel alike; 0 for none
     aerosol_falloff: f32,     // 1/m aerosols' density drop per altitude
     shadowed: u32,            // 1 with a fog shadow volume to read; 0 leaves the fog sunlit
+    haze_back: vec3<f32>,     // the haze's sunlight past haze_color by cos² to the sun, cd/m²
+    haze_glow: vec3<f32>,     // the haze's glow around the sun, by Henyey-Greenstein over its even share, cd/m²
+    haze_glow_width: vec3<f32>, // that glow's g per channel
 }
 
 // Whether any layer has density.
@@ -80,19 +83,29 @@ fn height_fog_transmittance(fog: HeightFog, cam_pos: vec3<f32>, world_pos: vec3<
     return exp(-layers.x * fog.extinction - layers.y * fog.molecule_extinction - vec3<f32>(layers.z));
 }
 
-// Phase functions past their even share: the even share is in `color` and
-// `haze_color`, what's left is the brightening around the sun.
+// The phase function past its even share: the even share is in `color`, what's
+// left is the brightening around the sun.
 const EVEN_SHARE: f32 = 0.07957747; // 1 / 4π
 
-// Droplets and aerosols (Henyey-Greenstein): a strong glow toward the sun.
+// Droplets (Henyey-Greenstein): a strong glow toward the sun.
 fn forward_glow(cos_sun: f32, g: f32) -> f32 {
     let phase = EVEN_SHARE * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cos_sun, 1.5);
     return max(phase - EVEN_SHARE, 0.0);
 }
 
-// Molecules (Rayleigh): close to even, a little brighter toward and away from the sun.
-fn molecular_glow(cos_sun: f32) -> f32 {
-    return max(0.75 * EVEN_SHARE * (1.0 + cos_sun * cos_sun) - EVEN_SHARE, 0.0);
+// The light the mist scatters toward the eye at `cos_sun` from the sun, with
+// `sunlit` of it reached by the sun.
+fn mist_light(fog: HeightFog, cos_sun: f32, sunlit: f32) -> vec3<f32> {
+    let even = max(fog.color - (1.0 - sunlit) * fog.sun_color * EVEN_SHARE, vec3<f32>(0.0));
+    return even + fog.sun_color * forward_glow(cos_sun, fog.sun_forward) * sunlit;
+}
+
+// The light the haze scatters toward the eye at `cos_sun` from the sun: far
+// off, the sky's horizon that way. With `sunlit` of it reached by the sun.
+fn haze_light(fog: HeightFog, cos_sun: f32, sunlit: f32) -> vec3<f32> {
+    let g = fog.haze_glow_width;
+    let glow = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cos_sun, vec3<f32>(1.5));
+    return fog.haze_color + (fog.haze_back * cos_sun * cos_sun + fog.haze_glow * glow) * sunlit;
 }
 
 // The integral of the sun's share over a shadow margin, where the share ramps
@@ -232,8 +245,7 @@ fn apply_height_fog(
 }
 
 // `apply_height_fog` with `sunlit` of the fog reached by the sun
-// (`fog_sunlit_share`): the rest loses its glow toward the sun and the mist the
-// sun's even share of its colour, keeping only the sky's light.
+// (`fog_sunlit_share`): the rest keeps only the sky's light.
 fn apply_height_fog_lit(
     fog: HeightFog,
     color: vec3<f32>,
@@ -246,18 +258,12 @@ fn apply_height_fog_lit(
     // scatters toward the eye takes its place in the same measure.
     let layers = height_fog_layers(fog, cam_pos, world_pos);
     let mist = layers.x * fog.extinction;
-    let molecules = layers.y * fog.molecule_extinction;
-    let aerosols = vec3<f32>(layers.z);
-    let haze = molecules + aerosols;
+    let haze = layers.y * fog.molecule_extinction + vec3<f32>(layers.z);
     let depth = mist + haze;
     let transmittance = exp(-depth);
-    // Each layer lends the ray its colour in proportion to the depth it adds.
-    let mist_color = max(fog.color - (1.0 - sunlit) * fog.sun_color * EVEN_SHARE, vec3<f32>(0.0));
-    let air = (mist * mist_color + haze * fog.haze_color) / max(depth, vec3<f32>(1e-30));
-    // Mist and aerosols glow strongly toward the sun; molecules hardly.
     let cos_sun = dot(normalize(world_pos - cam_pos), fog.sun_direction);
-    let forward = forward_glow(cos_sun, fog.sun_forward);
-    let glow = ((mist + aerosols) * forward + molecules * molecular_glow(cos_sun)) / max(depth, vec3<f32>(1e-30));
-    let scattered = air + fog.sun_color * glow * sunlit;
+    // Each layer lends the ray its light in proportion to the depth it adds.
+    let scattered = (mist * mist_light(fog, cos_sun, sunlit) + haze * haze_light(fog, cos_sun, sunlit))
+        / max(depth, vec3<f32>(1e-30));
     return color * transmittance + scattered * exposure * (1.0 - transmittance);
 }

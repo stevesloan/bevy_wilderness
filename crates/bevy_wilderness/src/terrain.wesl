@@ -164,6 +164,9 @@ fn fog_copy() -> HeightFog {
         fog.aerosol_density,
         fog.aerosol_falloff,
         fog.shadowed,
+        fog.haze_back,
+        fog.haze_glow,
+        fog.haze_glow_width,
     );
 }
 

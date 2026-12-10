@@ -25,7 +25,7 @@ pub use clipmap::{
     CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, SurroundLayer, TerrainLayer, TerrainMasks, TerrainSurround, MAX_SURROUND_LAYERS,
 };
 #[cfg(feature = "editing")]
-pub use clipmap::{ClipmapStamp, RebakeRequested};
+pub use clipmap::{ClipmapStamp, RebakeRequested, ReplaceSurroundSun};
 pub use fog_shadow::{FogShadowSize, FogShadowViewer, FogShadowVolume};
 pub use eye_sun::EyeSunlight;
 pub use height_fog::{HeightFog, HeightFogParams};
@@ -130,6 +130,9 @@ impl Plugin for ClipmapPlugin {
             Update,
             (
                 rvt::process_rebake_requests.before(init_rvt),
+                clipmap::replace_surround_sun
+                    .after(clipmap::assemble_surround)
+                    .before(vt::update_vt),
                 clipmap::sync_editable_materials,
                 clipmap::sync_clay_flag,
                 clipmap::sync_clay_shadows,
