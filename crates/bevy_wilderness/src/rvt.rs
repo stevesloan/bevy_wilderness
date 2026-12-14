@@ -1,7 +1,7 @@
 use bevy::{
     asset::{AssetPath, embedded_path},
     camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
-    core_pipeline::tonemapping::Tonemapping,
+    core_pipeline::tonemapping::{DebandDither, Tonemapping},
     pbr::Material,
     prelude::*,
     render::{
@@ -475,6 +475,7 @@ pub(crate) fn init_rvt(
                     RenderTarget::Image(check_target.clone().into()),
                     projection(),
                     Tonemapping::None,
+                    DebandDither::Disabled,
                     Msaa::Off,
                     camera_transform,
                     RenderLayers::layer(check_layer),
@@ -513,6 +514,7 @@ pub(crate) fn init_rvt(
                     RenderTarget::Image(target.into()),
                     projection(),
                     Tonemapping::None,
+                    DebandDither::Disabled,
                     Msaa::Off,
                     camera_transform,
                     RenderLayers::layer(layer),
@@ -573,6 +575,7 @@ pub(crate) fn init_rvt(
                     RenderTarget::Image(sentinel_target.clone().into()),
                     projection(),
                     Tonemapping::None,
+                    DebandDither::Disabled,
                     Msaa::Off,
                     camera_transform,
                     RenderLayers::layer(sentinel_layer),
