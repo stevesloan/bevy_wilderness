@@ -123,6 +123,11 @@ fn band(x: f32, lo: f32, hi: f32, blend: f32) -> f32 {
 
 const MAX_LAYERS: u32 = 4u;
 
+// How far below the highest layer another still shows, and how far below it the
+// weights still record it. Both match `terrain.wesl`.
+const COMPOSITE_DEPTH: f32 = 0.2;
+const SHARE_DEPTH: f32 = 1.0;
+
 struct SplatResult {
     color: vec3<f32>,
     normal: vec3<f32>,
@@ -130,8 +135,8 @@ struct SplatResult {
     // Top-2 layer ids + blend, packed into 8 bits (2+2+4); the main pass
     // unpacks it to blend per-material detail.
     material_id: f32,
-    // Each layer's share after the height blend, summing to 1: filterable, for
-    // the main pass to draw the materials itself up close.
+    // How near each layer came to winning the height blend, summing to 1:
+    // filterable, for the main pass to draw the materials itself up close.
     weights: vec4<f32>,
 }
 
@@ -431,7 +436,6 @@ fn splat_terrain(
         maxs = max(maxs, scores[i]);
     }
 
-    const TRANSITION = 0.2;
     var rgb = vec3<f32>(0.0);
     var nsum = vec3<f32>(0.0);
     var orm = vec3<f32>(0.0);
@@ -443,13 +447,13 @@ fn splat_terrain(
     var b1 = -1.0;
     var i1 = 0u;
     for (var i = 0u; i < MAX_LAYERS; i++) {
-        let b = max(0.0, scores[i] - (maxs - TRANSITION));
+        let b = max(0.0, scores[i] - (maxs - COMPOSITE_DEPTH));
         rgb += colors[i] * b;
         nsum += normals[i] * b;
         orm += orms[i] * b;
         rough += params.roughness[i] * b;
         bsum += b;
-        shares[i] = b;
+        shares[i] = max(0.0, scores[i] - (maxs - SHARE_DEPTH));
         if b > b0 {
             b1 = b0; i1 = i0;
             b0 = b; i0 = i;
@@ -476,7 +480,7 @@ fn splat_terrain(
     let t2 = clamp(2.0 * b1 / max(b0 + b1, 1e-4), 0.0, 1.0);
     let q = floor(t2 * 15.0 + 0.5);
     out.material_id = (f32(i0) + f32(i1) * 4.0 + q * 16.0) / 255.0;
-    out.weights = shares * inv;
+    out.weights = shares / max(dot(shares, vec4<f32>(1.0)), 1e-4);
     return out;
 }
 

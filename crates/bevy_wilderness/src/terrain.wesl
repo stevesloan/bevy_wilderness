@@ -202,6 +202,8 @@ struct DetailParams {
     layer_count: u32,
     // Per layer, the micro tiling (m); 0 = none.
     layer_micro: vec4<f32>,
+    // Per layer, the clipmap's tiling (m).
+    layer_macro: vec4<f32>,
     micro_near: f32,
     micro_far: f32,
     micro_strength: f32,
@@ -537,16 +539,14 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
         view.view_from_world[3].z,
     ), in.world_position);
 
-    // Suppress the sun's grazing specular on rough terrain. Bevy's BRDF assumes
-    // full grazing Fresnel (f90 ≈ 1); dry rough ground doesn't reach it (its
-    // microgeometry self-shadows at grazing), so a low sun otherwise sheens the
-    // whole sunward slope white — dry terrain looks wet at sunset. Keep only
-    // `SUN_SPEC_KEEP` of the specular when fully rough, ~all of it when smooth
-    // (wet rock / ice / water keep their sheen). `directional_light` with diffuse
-    // off is the specular-only lobe, subtracted below so diffuse/shadow/atmosphere
-    // stay intact.
-    const SUN_SPEC_KEEP = 0.25;
-    let sun_spec_keep = mix(1.0, SUN_SPEC_KEEP, perceptual_roughness);
+    // Rough ground has no sheen. Bevy's BRDF takes grazing Fresnel to 1 at any
+    // roughness, so toward a low sun the lobe outshines the ground's own colour
+    // several times over and bleaches it, where real ground's relief shadows
+    // itself. Faded out by the roughness of grass and soil; wet rock, ice and
+    // water keep theirs. `directional_light` with diffuse off is the
+    // specular-only lobe, subtracted below so diffuse/shadow/atmosphere stay
+    // intact.
+    let spec_keep = 1.0 - smoothstep(0.5, 0.9, perceptual_roughness);
 
     // Directional lights (the sun), attenuated by CSM shadow × baked sun-visibility.
     var direct = vec3<f32>(0.0);
@@ -559,8 +559,8 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
             shadow *= in.directional_shadow_factor;
         }
         var contrib = lighting::directional_light(i, &li, true);
-        if sun_spec_keep < 0.999 {
-            contrib -= (1.0 - sun_spec_keep) * lighting::directional_light(i, &li, false);
+        if spec_keep < 0.999 {
+            contrib -= (1.0 - spec_keep) * lighting::directional_light(i, &li, false);
         }
         direct += contrib * shadow * sun_vis;
     }
@@ -631,7 +631,7 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
     if !baked.found {
         indirect += env.diffuse * diffuse_occ;
     }
-    indirect += env.specular * spec_occ;
+    indirect += env.specular * spec_occ * spec_keep;
     }
     if !baked.found {
         // Flat ambient ignores the normal entirely; keep it on the shading normal.
@@ -728,6 +728,8 @@ struct VtSample {
     roughness: f32,
     // The finest level that covers this point, for the material-id read.
     id_level: u32,
+    // The texel size (m) of what was read, averaged over the levels blended.
+    texel: f32,
 }
 
 // Composites the clipmap's levels finest to coarsest. A level contributes where
@@ -741,6 +743,7 @@ fn vt_sample(xz: vec2<f32>, footprint: f32) -> VtSample {
     var albedo = vec4<f32>(0.0);
     var normal = vec3<f32>(0.0);
     var rough = 0.0;
+    var texel = 0.0;
     var id_level = dev.vt.count - 1u;
     var id_found = false;
     // Debug: the whole-world level alone (`TerrainDebugView::OneLevel`).
@@ -770,12 +773,13 @@ fn vt_sample(xz: vec2<f32>, footprint: f32) -> VtSample {
         albedo += a * w;
         normal += oct_decode(n.rg) * w;
         rough += n.b * w;
+        texel += level.info.x * w;
         remaining -= w;
         if remaining <= 1e-3 {
             break;
         }
     }
-    return VtSample(albedo, normalize(normal), rough, id_level);
+    return VtSample(albedo, normalize(normal), rough, id_level, texel);
 }
 
 // --- Biplanar projection (near overlay) ---
@@ -818,15 +822,20 @@ fn geo_normal_at(xz: vec2<f32>) -> vec3<f32> {
 // How far below the higher material the other still shows, in height: small is
 // a crisp edge, large a soft one. Near the camera, then past the micro tiling.
 const DETAIL_BLEND_DEPTH: f32 = 0.08;
-const DETAIL_BLEND_DEPTH_FAR: f32 = 0.25;
-// Layers with a smaller share of the clipmap texel aren't sampled up close.
-const NEAR_MIN_SHARE: f32 = 0.01;
+const DETAIL_BLEND_DEPTH_FAR: f32 = 0.15;
+// How far the near relief moves a boundary, over the clipmap's height blend.
+const NEAR_HEIGHT_GAIN: f32 = 1.6;
+// Layers further behind than the near relief can make up aren't sampled.
+const NEAR_REACH: f32 = 0.6;
+// Both match `vt_composite.wesl`.
+const COMPOSITE_DEPTH: f32 = 0.2;
+const SHARE_DEPTH: f32 = 1.0;
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
-// The layers' shares in a clipmap level, cubic B-spline filtered from four
-// bilinear taps. A texel's shares are close to all-or-nothing, so bilinear
-// filtering draws the texel grid into every boundary; the B-spline is smooth.
-fn shares_bspline(uv: vec2<f32>, layer: u32) -> vec4<f32> {
+// The layers' weights in a clipmap level, cubic B-spline filtered from four
+// bilinear taps: bilinear filtering alone draws the texel grid into every
+// boundary.
+fn weights_bspline(uv: vec2<f32>, layer: u32) -> vec4<f32> {
     let size = f32(dev.vt.size);
     let pos = uv * size - 0.5;
     let base = floor(pos);
@@ -934,6 +943,84 @@ fn detail_sample(
         }
     }
     return s;
+}
+
+// --- Cliffs ---
+// The clipmap is drawn from above, so its texels stretch down a face by
+// 1/cos(slope) and even its finest level blurs there. On steep ground the
+// layers are read again at the clipmap's own tiling and hex offsets, projected
+// from the side, once at the pixel's footprint and once at the clipmap texel's.
+// The first over the second is the detail the clipmap lost: 1 where it lost
+// none, so the clipmap's colour, tints and light stand and nothing shows a seam.
+
+// The normal's y where that starts and where it's whole: 37 and 53 degrees.
+const CLIFF_START: f32 = 0.8;
+const CLIFF_FULL: f32 = 0.6;
+const CLIFF_MAX_GAIN: f32 = 3.0;
+const CLIFF_MIN_SHARE: f32 = 0.05;
+
+fn cliff_weight(normal_y: f32) -> f32 {
+    return 1.0 - smoothstep(CLIFF_FULL, CLIFF_START, normal_y);
+}
+
+// The ground's rise along one clipmap texel in X and in Z, as world steps.
+fn texel_steps(n: vec3<f32>, texel: f32) -> array<vec3<f32>, 2> {
+    let fall = n.xz / max(n.y, 0.1);
+    return array<vec3<f32>, 2>(vec3(1.0, -fall.x, 0.0) * texel, vec3(0.0, -fall.y, 1.0) * texel);
+}
+
+fn cliff_gain(sharp: f32, blurred: f32) -> f32 {
+    return clamp(sharp / max(blurred, 1e-4), 1.0 / CLIFF_MAX_GAIN, CLIFF_MAX_GAIN);
+}
+
+struct CliffSample {
+    // What to multiply the clipmap's colour by.
+    gain: f32,
+    normal: vec3<f32>,
+}
+
+fn cliff_sample(
+    shares: vec4<f32>,
+    pw: vec3<f32>,
+    p: vec3<f32>,
+    dp_dx: vec3<f32>,
+    dp_dy: vec3<f32>,
+    geo: vec3<f32>,
+    texel: f32,
+) -> CliffSample {
+    let steps = texel_steps(geo, texel);
+    var sharp = 0.0;
+    var blurred = 0.0;
+    var normal = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        if i >= detail.layer_count || shares[i] <= CLIFF_MIN_SHARE {
+            continue;
+        }
+        let scale = 1.0 / detail.layer_macro[i];
+        for (var k = 0u; k < 3u; k++) {
+            if pw[k] <= 0.0 {
+                continue;
+            }
+            let b = projection_basis(k);
+            let to_uv = transpose(mat2x3<f32>(b[0], b[1])) * scale;
+            let uv = to_uv * p;
+            let hexes = hex_taps(uv);
+            for (var t = 0u; t < 3u; t++) {
+                let w = hexes.taps[t].z * pw[k] * shares[i];
+                if w <= 0.0 {
+                    continue;
+                }
+                let at = uv + hexes.taps[t].xy;
+                let near = textureSampleGrad(detail_albedo_array, detail_albedo_sampler, at, i, to_uv * dp_dx, to_uv * dp_dy).rgb;
+                let far = textureSampleGrad(detail_albedo_array, detail_albedo_sampler, at, i, to_uv * steps[0], to_uv * steps[1]).rgb;
+                sharp += dot(near, LUMA) * w;
+                blurred += dot(far, LUMA) * w;
+                let tn = textureSampleGrad(detail_normal_array, detail_albedo_sampler, at, i, to_uv * dp_dx, to_uv * dp_dy).xyz * 2.0 - 1.0;
+                normal += whiteout(vec3<f32>(tn.xy * detail.layer_normal[i], tn.z), geo, b) * w;
+            }
+        }
+    }
+    return CliffSample(cliff_gain(sharp, blurred), normalize(normal));
 }
 
 // The ground's sun shadow, from the field that shadows meshes, tested at the
@@ -1097,8 +1184,46 @@ fn fragment(
     let world_dx = dpdx(in.world_position.xyz);
     let world_dy = dpdy(in.world_position.xyz);
 
-    var world_normal = base_normal;
-    var albedo = vt.albedo.rgb;
+    var macro_normal = base_normal;
+    var macro_albedo = vt.albedo.rgb;
+    var geo = base_normal;
+    var pw = vec3<f32>(0.0);
+    var shares = vec4<f32>(0.0);
+    var lead = vec4<f32>(-SHARE_DEPTH);
+    let layered_near = detail_fade > 0.001 && (flags & 4u) == 0u;
+    // By the triangle's own slope, which costs no reads: a little generous, as
+    // the smooth normal decides below.
+    let maybe_cliff = abs(normalize(cross(world_dx, world_dy)).y) < CLIFF_START + 0.05 && dev.debug_view != 4u;
+    if layered_near || maybe_cliff {
+        // The clipmap supplies the layers' weights, from the finest level
+        // covering this point.
+        let level = dev.vt.levels[vt.id_level];
+        var share_uv = in.world_position.xz / level.info.y + 0.5;
+        if (flags & 8u) == 0u && vt.id_level + 1u == dev.vt.count {
+            share_uv = clamp(share_uv, vec2(0.0), vec2(1.0));
+        }
+        let weights = weights_bspline(share_uv, vt.id_level + dev.vt.count);
+        // Each layer's height-blend score below the winner's, and from that its
+        // share of the clipmap's colour.
+        let top_weight = max(max(weights.x, weights.y), max(weights.z, weights.w));
+        lead = SHARE_DEPTH * (weights / max(top_weight, 1e-4) - 1.0);
+        shares = max(lead + COMPOSITE_DEPTH, vec4<f32>(0.0));
+        shares /= dot(shares, vec4<f32>(1.0));
+        geo = geo_normal_at(in.world_position.xz);
+        pw = projection_weights(geo);
+    }
+    // What the near field's relief is laid over: the bare ground, or a cliff's.
+    var relief = geo;
+    let steep = cliff_weight(geo.y);
+    if maybe_cliff && steep > 0.001 {
+        let cliff = cliff_sample(shares, pw, in.world_position.xyz, world_dx, world_dy, geo, vt.texel);
+        macro_albedo *= mix(1.0, cliff.gain, steep);
+        macro_normal = normalize(mix(base_normal, cliff.normal, steep));
+        relief = normalize(mix(geo, cliff.normal, steep));
+    }
+
+    var world_normal = macro_normal;
+    var albedo = macro_albedo;
     var rough = vt.roughness;
     var ao = 1.0;
     if detail_fade > 0.001 && (flags & 4u) != 0u {
@@ -1144,36 +1269,25 @@ fn fragment(
     } else if detail_fade > 0.001 {
         // The near field, drawn from the materials themselves: each layer's full
         // albedo, normal and roughness at its real-scale tiling, height-blended
-        // per pixel, rather than the clipmap's texels. The clipmap supplies the
-        // layers' shares (filterable, from the finest level covering this point)
-        // and, below, the macro variation the near colour carries.
-        let level = dev.vt.levels[vt.id_level];
-        var share_uv = in.world_position.xz / level.info.y + 0.5;
-        if (flags & 8u) == 0u && vt.id_level + 1u == dev.vt.count {
-            share_uv = clamp(share_uv, vec2(0.0), vec2(1.0));
-        }
-        let shares = shares_bspline(share_uv, vt.id_level + dev.vt.count);
-
-        let geo = geo_normal_at(in.world_position.xz);
-        let pw = projection_weights(geo);
+        // per pixel, rather than the clipmap's texels. Below, the clipmap's
+        // colour supplies the macro variation the near colour carries.
         let mean_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
         let micro_fade = (1.0 - smoothstep(detail.micro_near, detail.micro_far, cam_dist)) * detail.micro_strength;
         var samples: array<DetailSample, 4>;
-        var means: array<vec3<f32>, 4>;
         var scores = array<f32, 4>(-1e9, -1e9, -1e9, -1e9);
         var top = -1e9;
         var macro_mean = vec3<f32>(0.0);
         for (var i = 0u; i < 4u; i++) {
-            if i >= detail.layer_count || shares[i] <= NEAR_MIN_SHARE {
+            if i >= detail.layer_count || lead[i] <= -NEAR_REACH {
                 continue;
             }
             let scale = 1.0 / detail.layer_tiling[i];
             samples[i] = detail_sample(
-                i, pw, in.world_position.xyz * scale, world_dx * scale, world_dy * scale, geo,
+                i, pw, in.world_position.xyz * scale, world_dx * scale, world_dy * scale, relief,
                 detail.layer_normal[i] * detail.normal_strength, true,
             );
-            means[i] = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, vec2(0.5), i, mean_lod).rgb;
-            macro_mean += means[i] * shares[i];
+            let mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, vec2(0.5), i, mean_lod);
+            macro_mean += mean.rgb * shares[i];
             // The same material at a much smaller tiling, for its relief only:
             // its colour would lay a second pattern over the material's own.
             if detail.layer_micro[i] > 0.0 && micro_fade > 0.001 {
@@ -1187,7 +1301,9 @@ fn fragment(
                 // over metres, and an edge that follows it is one smooth cut.
                 samples[i].height = mix(samples[i].height, micro.height, 0.5 * micro_fade);
             }
-            scores[i] = shares[i] + samples[i].height * detail.layer_height_blend[i];
+            // Around the layer's mean height, so on average a boundary stays
+            // where the clipmap drew it.
+            scores[i] = lead[i] + (samples[i].height - mean.a) * detail.layer_height_blend[i] * NEAR_HEIGHT_GAIN;
             top = max(top, scores[i]);
         }
         // Crisp where the fine relief breaks the edge up, softer past it, where
@@ -1213,9 +1329,9 @@ fn fragment(
         // The clipmap's colour over the plain mix of the same layers' means is
         // what it adds at macro scale: mask tints, broad tiling variation. Carried
         // as brightness only, so it can't shift hue.
-        let macro_ratio = clamp(dot(vt.albedo.rgb, LUMA) / max(dot(macro_mean, LUMA), 1e-4), 0.3, 3.0);
-        albedo = mix(vt.albedo.rgb, near_albedo * inv * macro_ratio, detail_fade);
-        world_normal = normalize(mix(base_normal, normalize(near_normal), detail_fade));
+        let macro_ratio = clamp(dot(macro_albedo, LUMA) / max(dot(macro_mean, LUMA), 1e-4), 0.3, 3.0);
+        albedo = mix(macro_albedo, near_albedo * inv * macro_ratio, detail_fade);
+        world_normal = normalize(mix(macro_normal, normalize(near_normal), detail_fade));
         rough = mix(vt.roughness, near_rough * inv, detail_fade);
         ao = mix(1.0, near_ao * inv, detail_fade);
     }

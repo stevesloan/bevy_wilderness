@@ -134,6 +134,8 @@ pub(crate) struct DetailParams {
     layer_count: u32,
     /// Per layer, the micro tiling (m); 0 = none.
     layer_micro: Vec4,
+    /// Per layer, the clipmap's tiling (m).
+    layer_macro: Vec4,
     micro_near: f32,
     micro_far: f32,
     micro_strength: f32,
@@ -160,6 +162,7 @@ impl DetailParams {
             layer_roughness: lanes(&|l| l.roughness, 1.0),
             layer_count: clipmap.layers.len().min(crate::MAX_TERRAIN_LAYERS) as u32,
             layer_micro: lanes(&|l| l.micro_tiling.map_or(0.0, |t| t.max(1e-3)), 0.0),
+            layer_macro: lanes(&|l| l.tiling_scale.max(1e-3), 1.0),
             micro_near: d.micro_near,
             micro_far: d.micro_far.max(d.micro_near + 1e-3),
             micro_strength: d.micro_strength,
