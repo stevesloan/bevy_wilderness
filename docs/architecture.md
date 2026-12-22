@@ -391,11 +391,13 @@ There are **no realtime shadow passes in normal rendering** — terrain is
 2. **Near field**, faded by camera distance (`DetailConfig.near/far`) and
    skipped past `far` (derivatives hoisted out of the branch). Two paths:
    - **Two-layer detail (desktop): drawn from the materials.** Reads the layers'
-     shares from the normal array's second half (B-spline filtered, so the
-     texel grid doesn't print into boundaries), then samples every layer with
-     a share at its `detail_tiling` — albedo with height in alpha, normal, ORM,
-     biplanar on steep ground, hex tiled against repeats — and height-blends
-     them per pixel. A layer's
+     weights from the normal array's second half (B-spline filtered, so the
+     texel grid doesn't print into boundaries): how near each came to winning
+     the composite's height blend, so the near relief can move a boundary by
+     metres. Then samples every layer in reach at its `detail_tiling` — albedo
+     with height in alpha, normal, ORM, biplanar on steep ground, hex tiled
+     against repeats — and height-blends them per pixel, each height around its
+     layer's mean, so a boundary stays where the clipmap drew it. A layer's
      `micro_tiling` adds relief to its normal and its height to the blend
      within `micro_near/far`; the blend edge widens past it. The clipmap's
      colour over the plain mix of the same layers' means carries its macro
