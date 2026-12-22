@@ -212,7 +212,8 @@ pub fn build_terrain_array(layers: &[Image], srgb: bool) -> Image {
 /// roughly-linear space (averaging encoded bytes skews dark); gamma 2.0
 /// (square/sqrt) stands in for the sRGB curve — indistinguishable for mip
 /// averaging and much cheaper than the exact transfer function. Alpha is
-/// always averaged linearly.
+/// always averaged linearly. Averages round to nearest: truncating at every
+/// level would lean a normal map's coarse mips to one side.
 fn downsample_rgba8(src: &[u8], w: u32, h: u32, srgb: bool) -> Vec<u8> {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
     let mut out = Vec::with_capacity((nw * nh * 4) as usize);
@@ -227,11 +228,35 @@ fn downsample_rgba8(src: &[u8], w: u32, h: u32, srgb: bool) -> Vec<u8> {
                 let avg = if srgb && c < 3 {
                     (((a * a + b * b + cc * cc + d * d) as f32 / 4.0).sqrt() + 0.5) as u32
                 } else {
-                    (a + b + cc + d) / 4
+                    (a + b + cc + d + 2) / 4
                 };
                 out.push(avg as u8);
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mips_do_not_lean() {
+        let mut state = 1u32;
+        let mut level: Vec<u8> = (0..64 * 64 * 4)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                118 + ((state >> 16) % 21) as u8
+            })
+            .collect();
+        let mean = |v: &[u8]| v.iter().map(|&x| f32::from(x)).sum::<f32>() / v.len() as f32;
+        let before = mean(&level);
+        let mut size = 64;
+        while size > 4 {
+            level = downsample_rgba8(&level, size, size, false);
+            size /= 2;
+        }
+        assert!((mean(&level) - before).abs() < 0.75, "{before} became {}", mean(&level));
+    }
 }

@@ -394,7 +394,8 @@ There are **no realtime shadow passes in normal rendering** — terrain is
      shares from the normal array's second half (B-spline filtered, so the
      texel grid doesn't print into boundaries), then samples every layer with
      a share at its `detail_tiling` — albedo with height in alpha, normal, ORM,
-     biplanar on steep ground — and height-blends them per pixel. A layer's
+     biplanar on steep ground, hex tiled against repeats — and height-blends
+     them per pixel. A layer's
      `micro_tiling` adds relief to its normal and its height to the blend
      within `micro_near/far`; the blend edge widens past it. The clipmap's
      colour over the plain mix of the same layers' means carries its macro
@@ -402,7 +403,9 @@ There are **no realtime shadow passes in normal rendering** — terrain is
    - **Single-layer detail (standalone): grain over the clipmap.** Reads the
      packed material ids **NEAREST** with a world-locked ±½-texel jitter
      standing in for bilinear, and multiplies the top material's
-     **unit-mean** brightness (`da / da_mean`) into the clipmap's albedo.
+     **unit-mean** brightness (`da / da_mean`) into the clipmap's albedo, at
+     the material's `detail_tiling`. The full shader adds its normal and ORM,
+     biplanar on steep ground; Simple projects from above only.
 3. **Lighting** — `terrain_apply_lighting`, a trimmed fork of Bevy's
    `apply_pbr_lighting` (base layer only):
    - directional lights × CSM shadow (if any) × **field sun visibility**, with grazing
@@ -479,8 +482,8 @@ bytes) before anything reads them.
 
 **Textures.** `load_terrain_array(images, paths, srgb)` decodes one file per
 layer into a mip-chained 2D array (mips matter: coarse clipmap levels
-sample them heavily minified). Normal maps are **OpenGL convention**; the bake and overlay flip X
-to match the reorientation tangent — DirectX normals make cracks look raised.
+sample them heavily minified). Normal maps are **OpenGL convention**; `whiteout` in
+both shaders negates green, which points against v — DirectX normals make cracks look raised.
 
 **`Heightfield`** (`editing`): CPU bilinear height query matching the shader.
 Requires a CPU-resident R16Unorm image; does not wrap for looping terrain.
@@ -572,6 +575,14 @@ The game's ordering of this work, and why, lives in its own plan (Totem's
 - **Specular anti-aliasing.** Roughness from normal variance (Toksvig) in the
   clipmap levels and detail normals, plus a geometric term from screen-space
   normal derivatives. Kills sparkle on rough ground, worst in VR.
+- **Simple's grain on cliffs.** It projects from above only, so it smears down
+  steep faces. One projection along the dominant axis keeps it to one sample;
+  measure it on a standalone headset first.
+- **Occlusion in the lit clipmap.** The composite samples the ORM's occlusion and
+  drops it, so `TerrainShading::Simple` has none. Free per frame if applied to
+  the indirect light in `lit_texel`.
+- **`DetailConfig::tiling` is unused** since both detail paths take the layer's
+  `detail_tiling`; removing it breaks hosts that set it.
 - **Unbaked fallback outside `editing`.** Clay exists only with `editing`; a
   shipping build shows an unshaded surface until the clipmap is ready.
 - **Edge coverage on finite terrain:** fade shading past the heightmap, where

@@ -190,7 +190,6 @@ fn sun_shadow_copy() -> SunShadowParams {
 
 // Near-range detail overlay parameters.
 struct DetailParams {
-    tiling: f32,
     normal_strength: f32,
     albedo_strength: f32,
     near: f32,
@@ -802,7 +801,7 @@ fn projection_basis(k: u32) -> mat3x3<f32> {
 
 fn whiteout(tn: vec3<f32>, n: vec3<f32>, b: mat3x3<f32>) -> vec3<f32> {
     return b[0] * (tn.x + dot(n, b[0]))
-        + b[1] * (tn.y + dot(n, b[1]))
+        + b[1] * (dot(n, b[1]) - tn.y)
         + b[2] * (abs(tn.z) * dot(n, b[2]));
 }
 
@@ -849,6 +848,41 @@ fn shares_bspline(uv: vec2<f32>, layer: u32) -> vec4<f32> {
     return g0.y * (g0.x * t00 + g1.x * t10) + g1.y * (g0.x * t01 + g1.x * t11);
 }
 
+// --- Hex tiling (near field) ---
+// The composite's (`vt_composite.wesl`), at the near tiling: each hex cell reads
+// the texture at its own offset, so the tile doesn't repeat across the ground.
+
+fn hex_hash(p: vec2<f32>) -> vec2<f32> {
+    let r = vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3)));
+    return fract(sin(r) * 43758.5453);
+}
+
+struct HexTaps {
+    // Each tap's uv offset (xy) and weight (z). Weights sum to 1.
+    taps: array<vec3<f32>, 3>,
+}
+
+// Taps below this share are dropped, which leaves one over most of a cell.
+const HEX_MIN_WEIGHT: f32 = 0.02;
+
+fn hex_taps(uv: vec2<f32>) -> HexTaps {
+    let skewed = vec2<f32>(uv.x - 0.57735027 * uv.y, 1.15470054 * uv.y);
+    let base = floor(skewed);
+    let f = fract(skewed);
+    let fz = 1.0 - f.x - f.y;
+    let s = step(0.0, -fz);
+    let s2 = 2.0 * s - 1.0;
+    var w = pow(vec3<f32>(-fz * s2, s - f.y * s2, s - f.x * s2), vec3<f32>(7.0));
+    w /= w.x + w.y + w.z;
+    w = max(w - HEX_MIN_WEIGHT, vec3<f32>(0.0));
+    w /= w.x + w.y + w.z;
+    var out: HexTaps;
+    out.taps[0] = vec3<f32>(hex_hash(base + vec2<f32>(s, s)), w.x);
+    out.taps[1] = vec3<f32>(hex_hash(base + vec2<f32>(s, 1.0 - s)), w.y);
+    out.taps[2] = vec3<f32>(hex_hash(base + vec2<f32>(1.0 - s, s)), w.z);
+    return out;
+}
+
 struct DetailSample {
     // Unnormalized, already reoriented onto the surface.
     normal: vec3<f32>,
@@ -859,7 +893,8 @@ struct DetailSample {
 }
 
 // One material's detail, projected by `pw`. `p` and its derivatives are world
-// position over the detail tiling.
+// position over the detail tiling. `hex` hides the tile's repeats for up to
+// three times the samples.
 fn detail_sample(
     layer: u32,
     pw: vec3<f32>,
@@ -868,6 +903,7 @@ fn detail_sample(
     dp_dy: vec3<f32>,
     base_normal: vec3<f32>,
     strength: f32,
+    hex: bool,
 ) -> DetailSample {
     var s = DetailSample(vec3(0.0), vec3(0.0), vec3(0.0), 0.0);
     for (var k = 0u; k < 3u; k++) {
@@ -878,12 +914,24 @@ fn detail_sample(
         let uv = vec2<f32>(dot(p, b[0]), dot(p, b[1]));
         let ddx = vec2<f32>(dot(dp_dx, b[0]), dot(dp_dx, b[1]));
         let ddy = vec2<f32>(dot(dp_dy, b[0]), dot(dp_dy, b[1]));
-        let tn = textureSampleGrad(detail_normal_array, detail_albedo_sampler, uv, layer, ddx, ddy).xyz * 2.0 - 1.0;
-        s.normal += whiteout(vec3<f32>(tn.xy * strength, tn.z), base_normal, b) * pw[k];
-        let albedo = textureSampleGrad(detail_albedo_array, detail_albedo_sampler, uv, layer, ddx, ddy);
-        s.albedo += albedo.rgb * pw[k];
-        s.height += albedo.a * pw[k];
-        s.orm += textureSampleGrad(detail_orm_array, detail_albedo_sampler, uv, layer, ddx, ddy).rgb * pw[k];
+        var hexes: HexTaps;
+        hexes.taps[0] = vec3<f32>(0.0, 0.0, 1.0);
+        if hex {
+            hexes = hex_taps(uv);
+        }
+        for (var t = 0u; t < 3u; t++) {
+            let w = hexes.taps[t].z * pw[k];
+            if w <= 0.0 {
+                continue;
+            }
+            let at = uv + hexes.taps[t].xy;
+            let tn = textureSampleGrad(detail_normal_array, detail_albedo_sampler, at, layer, ddx, ddy).xyz * 2.0 - 1.0;
+            s.normal += whiteout(vec3<f32>(tn.xy * strength, tn.z), base_normal, b) * w;
+            let albedo = textureSampleGrad(detail_albedo_array, detail_albedo_sampler, at, layer, ddx, ddy);
+            s.albedo += albedo.rgb * w;
+            s.height += albedo.a * w;
+            s.orm += textureSampleGrad(detail_orm_array, detail_albedo_sampler, at, layer, ddx, ddy).rgb * w;
+        }
     }
     return s;
 }
@@ -995,9 +1043,8 @@ fn fragment(
         // the clipmap keeps the colour.
         let simple_dist = distance(view.world_position, in.world_position.xyz);
         let simple_fade = 1.0 - smoothstep(detail.near, detail.far, simple_dist);
-        let simple_p = in.world_position.xyz / detail.tiling;
-        let simple_dx = dpdx(simple_p);
-        let simple_dy = dpdy(simple_p);
+        let simple_dx = dpdx(in.world_position.xyz);
+        let simple_dy = dpdy(in.world_position.xyz);
         var simple_lit = vt.albedo.rgb;
         if simple_fade > 0.001 {
             let simple_jitter = hash22(in.world_position.xz) - 0.5;
@@ -1011,15 +1058,14 @@ fn fragment(
             let simple_id = u32(textureLoad(vt_normal_texture, simple_idx, vt.id_level, 0).a * 255.0 + 0.5) & 3u;
             // The grain alone: the detail's normal map and ORM cost a standalone
             // headset more than the relief they add at this tier.
-            let simple_b = projection_basis(1u);
+            let simple_scale = 1.0 / detail.layer_tiling[simple_id];
+            let simple_uv = in.world_position.xz * simple_scale;
             let simple_detail = textureSampleGrad(
                 detail_albedo_array, detail_albedo_sampler,
-                vec2<f32>(dot(simple_p, simple_b[0]), dot(simple_p, simple_b[1])), simple_id,
-                vec2<f32>(dot(simple_dx, simple_b[0]), dot(simple_dx, simple_b[1])),
-                vec2<f32>(dot(simple_dy, simple_b[0]), dot(simple_dy, simple_b[1])),
+                simple_uv, simple_id, simple_dx.xz * simple_scale, simple_dy.xz * simple_scale,
             ).rgb;
             let simple_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
-            let simple_mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, simple_p.xz, simple_id, simple_lod).rgb;
+            let simple_mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, simple_uv, simple_id, simple_lod).rgb;
             let simple_grain = min(dot(simple_detail, LUMA) / max(dot(simple_mean, LUMA), 1e-4), 3.0);
             simple_lit *= mix(1.0, simple_grain, detail.albedo_strength * simple_fade);
         }
@@ -1048,9 +1094,8 @@ fn fragment(
     // taken outside the branch so the guarded samples keep correct mip selection.
     // Debug: no detail overlay (`TerrainDebugView::NoDetail`).
     let detail_fade = select(1.0 - smoothstep(detail.near, detail.far, cam_dist), 0.0, dev.debug_view == 4u);
-    let detail_p = in.world_position.xyz / detail.tiling;
-    let detail_dx = dpdx(detail_p);
-    let detail_dy = dpdy(detail_p);
+    let world_dx = dpdx(in.world_position.xyz);
+    let world_dy = dpdy(in.world_position.xyz);
 
     var world_normal = base_normal;
     var albedo = vt.albedo.rgb;
@@ -1079,10 +1124,14 @@ fn fragment(
         // the detail must contribute *variation*, not colour, or the two multiply
         // into albedo squared. The coarsest mip is the layer's own mean, so the
         // grain is unit-mean by construction.
-        let strength = detail.normal_strength * detail_fade;
+        let strength = detail.layer_normal[id0] * detail.normal_strength * detail_fade;
+        let scale = 1.0 / detail.layer_tiling[id0];
         let da_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
-        let d = detail_sample(id0, vec3<f32>(0.0, 1.0, 0.0), detail_p, detail_dx, detail_dy, base_normal, strength);
-        let da_avg = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, detail_p.xz, id0, da_lod).rgb;
+        let d = detail_sample(
+            id0, projection_weights(base_normal), in.world_position.xyz * scale, world_dx * scale, world_dy * scale,
+            base_normal, strength, false,
+        );
+        let da_avg = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, vec2(0.5), id0, da_lod).rgb;
         world_normal = normalize(d.normal);
 
         // Grain is the detail's *brightness* around its own mean, capped: a
@@ -1090,7 +1139,7 @@ fn fragment(
         // rock purple. Brightness can't change hue.
         let grain = min(dot(d.albedo, LUMA) / max(dot(da_avg, LUMA), 1e-4), 3.0);
         albedo *= mix(1.0, grain, detail.albedo_strength * detail_fade);
-        rough = mix(vt.roughness, d.orm.g, detail_fade);
+        rough = mix(vt.roughness, d.orm.g * detail.layer_roughness[id0], detail_fade);
         ao = mix(1.0, d.orm.r, detail_fade);
     } else if detail_fade > 0.001 {
         // The near field, drawn from the materials themselves: each layer's full
@@ -1107,8 +1156,6 @@ fn fragment(
 
         let geo = geo_normal_at(in.world_position.xz);
         let pw = projection_weights(geo);
-        let world_dx = detail_dx * detail.tiling;
-        let world_dy = detail_dy * detail.tiling;
         let mean_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
         let micro_fade = (1.0 - smoothstep(detail.micro_near, detail.micro_far, cam_dist)) * detail.micro_strength;
         var samples: array<DetailSample, 4>;
@@ -1123,7 +1170,7 @@ fn fragment(
             let scale = 1.0 / detail.layer_tiling[i];
             samples[i] = detail_sample(
                 i, pw, in.world_position.xyz * scale, world_dx * scale, world_dy * scale, geo,
-                detail.layer_normal[i] * detail.normal_strength,
+                detail.layer_normal[i] * detail.normal_strength, true,
             );
             means[i] = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, vec2(0.5), i, mean_lod).rgb;
             macro_mean += means[i] * shares[i];
@@ -1133,7 +1180,7 @@ fn fragment(
                 let micro_scale = 1.0 / detail.layer_micro[i];
                 let micro = detail_sample(
                     i, pw, in.world_position.xyz * micro_scale, world_dx * micro_scale, world_dy * micro_scale,
-                    normalize(samples[i].normal), detail.layer_normal[i] * detail.normal_strength * micro_fade,
+                    normalize(samples[i].normal), detail.layer_normal[i] * detail.normal_strength * micro_fade, false,
                 );
                 samples[i].normal = micro.normal;
                 // Blend on the fine relief too: a large tiling's height changes

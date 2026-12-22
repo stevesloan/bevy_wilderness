@@ -68,8 +68,8 @@ pub struct TerrainLayer {
     /// enough that repetition doesn't show from a distance.
     pub tiling_scale: f32,
     /// World-space size of one tile up close, where the material is drawn
-    /// directly rather than from the clipmap (two-layer detail only): the scan's
-    /// real size, so it shows at the scale it was captured.
+    /// directly rather than from the clipmap, or grains it (single-layer detail):
+    /// the scan's real size, so it shows at the scale it was captured.
     pub detail_tiling: f32,
     /// A much smaller tiling of the same material for the last metres before
     /// the camera, adding its relief to the normal and nothing to the colour
@@ -148,7 +148,8 @@ pub struct DetailConfig {
     pub normal_array: Handle<Image>,
     /// Per-material detail ORM array (`2d_array`), for close-up roughness/AO.
     pub orm_array: Handle<Image>,
-    /// World size of one detail tile, in meters.
+    /// Unused: each layer's [`detail_tiling`](TerrainLayer::detail_tiling)
+    /// sizes its detail.
     pub tiling: f32,
     /// Detail-normal perturbation strength.
     pub normal_strength: f32,

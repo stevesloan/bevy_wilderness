@@ -120,13 +120,12 @@ impl Default for DevParams {
 /// layers, as the composite's `TerrainParams` do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, Reflect)]
 pub(crate) struct DetailParams {
-    tiling: f32,
     normal_strength: f32,
     albedo_strength: f32,
     /// Camera distances (m) over which the overlay fades out.
     near: f32,
     far: f32,
-    /// Per layer, for the direct near field: tile size (m), height-blend
+    /// Per layer, for the near detail: tile size (m), height-blend
     /// strength, normal strength, roughness multiplier.
     layer_tiling: Vec4,
     layer_height_blend: Vec4,
@@ -151,7 +150,6 @@ impl DetailParams {
             Vec4::from_array(v)
         };
         Self {
-            tiling: d.tiling.max(1e-3),
             normal_strength: d.normal_strength,
             albedo_strength: d.albedo_strength,
             near: d.near,

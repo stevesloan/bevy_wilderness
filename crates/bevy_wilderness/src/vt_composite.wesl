@@ -348,12 +348,12 @@ fn projection_basis(k: u32) -> mat3x3<f32> {
     return mat3x3<f32>(vec3(1.0, 0.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0));
 }
 
-// Whiteout blend of a tangent-space normal (x along the projection's u, y along
-// its v) onto the surface normal `n`. Correct on either side of the axis, so the
+// Whiteout blend of an OpenGL tangent-space normal (x along the projection's u,
+// y against its v, as texture rows run down) onto the surface normal `n`. Correct on either side of the axis, so the
 // side projections need no mirroring.
 fn whiteout(tn: vec3<f32>, n: vec3<f32>, b: mat3x3<f32>) -> vec3<f32> {
     return b[0] * (tn.x + dot(n, b[0]))
-        + b[1] * (tn.y + dot(n, b[1]))
+        + b[1] * (dot(n, b[1]) - tn.y)
         + b[2] * (abs(tn.z) * dot(n, b[2]));
 }
 
