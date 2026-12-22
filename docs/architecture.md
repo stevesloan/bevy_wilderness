@@ -407,7 +407,9 @@ There are **no realtime shadow passes in normal rendering** — terrain is
      standing in for bilinear, and multiplies the top material's
      **unit-mean** brightness (`da / da_mean`) into the clipmap's albedo, at
      the material's `detail_tiling`. The full shader adds its normal and ORM,
-     biplanar on steep ground; Simple projects from above only.
+     biplanar on steep ground. Simple projects from above only, and multiplies
+     in the unit-mean colour instead: with no normal map, hue is what tells moss
+     from soil as bright.
 3. **Lighting** — `terrain_apply_lighting`, a trimmed fork of Bevy's
    `apply_pbr_lighting` (base layer only):
    - directional lights × CSM shadow (if any) × **field sun visibility**, with grazing

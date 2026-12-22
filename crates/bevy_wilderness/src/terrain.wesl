@@ -1124,10 +1124,9 @@ fn fragment(
     // shadow, which the clipmap holds already applied (`VT_LIT` in
     // `vt_composite.wesl`), per texel of its level.
     @if(WILDERNESS_SIMPLE && !PREPASS_PIPELINE) {
-        // Near the viewer, the dominant material's grain over the clipmap, as
-        // the full shader's single-layer detail does: its id from the finest
-        // level's packed byte, its brightness around its own mean so
-        // the clipmap keeps the colour.
+        // Near the viewer, the dominant material's detail over the clipmap: its
+        // id from the finest level's packed byte, its colour around its own
+        // mean so the clipmap keeps the ground's.
         let simple_dist = distance(view.world_position, in.world_position.xyz);
         let simple_fade = 1.0 - smoothstep(detail.near, detail.far, simple_dist);
         let simple_dx = dpdx(in.world_position.xyz);
@@ -1153,8 +1152,8 @@ fn fragment(
             ).rgb;
             let simple_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
             let simple_mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, simple_uv, simple_id, simple_lod).rgb;
-            let simple_grain = min(dot(simple_detail, LUMA) / max(dot(simple_mean, LUMA), 1e-4), 3.0);
-            simple_lit *= mix(1.0, simple_grain, detail.albedo_strength * simple_fade);
+            let simple_grain = min(simple_detail / max(simple_mean, vec3<f32>(1e-4)), vec3<f32>(3.0));
+            simple_lit *= mix(vec3<f32>(1.0), simple_grain, detail.albedo_strength * simple_fade);
         }
         var simple_color = simple_lit * view.exposure;
         if fog.density + fog.molecule_density + fog.aerosol_density > 0.0 {
