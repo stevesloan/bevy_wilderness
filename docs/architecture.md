@@ -229,7 +229,7 @@ one solid + one wireframe instance per clipmap, shared by all rings.
 | Array | Format | Channels |
 | ----- | ------ | -------- |
 | albedo | `Rgba8UnormSrgb` | rgb albedo · a cavity |
-| normal | `Rgba8Unorm` | rg octahedral world normal · b roughness · a packed material ids; second half: each layer's share, rgba |
+| normal | `Rgba8Unorm` | rg octahedral world normal · b roughness · a unused; second half: each layer's share, rgba |
 
 The albedo array is `vt_size`² × levels and the normal array twice that, built once the heightmap loads (placeholders
 until then, replaced in place so material bindings stay valid). Level 0's texel
@@ -303,8 +303,8 @@ terrain.
   Normals are reoriented onto the geometric normal, taken by central
   differences across the level's texel (or the heightmap's, if larger), so a
   coarse level's normal is its texel's average slope rather than an aliased
-  point sample. The **top two layers** and their blend are packed into the
-  normal target's alpha byte (`i0 + 4·i1 + 16·q`) for the detail overlay.
+  point sample. How near each layer came to winning goes in the normal array's
+  second half, for the near field.
 - **Cavity** (`cavity_at`, albedo alpha, and the splat's cavity bands): the
   depression angle of an 8-tap ring at r = max(2 texels, 16 m), ±15° mapped
   to 0..1 (0.5 flat) — resolution- and height-range-independent. Shading reads
@@ -399,18 +399,20 @@ There are **no realtime shadow passes in normal rendering** — terrain is
      with height in alpha, normal, ORM, biplanar on steep ground, hex tiled
      against repeats — and height-blends them per pixel, each height around its
      layer's mean, so a boundary stays where the clipmap drew it. A layer's
-     `micro_tiling` adds relief to its normal and its height to the blend
-     within `micro_near/far`; the blend edge widens past it. The clipmap's
+     `micro_tiling` adds relief to its normal, its height to the blend and,
+     to its brightness, the grain finer than the detail's own texels, within
+     `micro_near/far`; the blend edge widens past it. The clipmap's
      colour over the plain mix of the same layers' means carries its macro
      variation (tints, broad tiling) onto the near colour, as brightness.
    - **Single-layer detail (standalone): grain over the clipmap.** Reads the
-     packed material ids **NEAREST** with a world-locked ±½-texel jitter
-     standing in for bilinear, and multiplies the top material's
-     **unit-mean** brightness (`da / da_mean`) into the clipmap's albedo, at
-     the material's `detail_tiling`. The full shader adds its normal and ORM,
-     biplanar on steep ground. Simple projects from above only, and multiplies
-     in the unit-mean colour instead: with no normal map, hue is what tells moss
-     from soil as bright.
+     layers' weights with one filtered fetch, and multiplies the leading
+     material's **unit-mean** brightness (`da / da_mean`) into the clipmap's
+     albedo, at the material's `detail_tiling`, weaker where the next comes
+     level so the cut between two doesn't show. The full shader adds its normal
+     and ORM, biplanar on steep ground. Simple projects along the one axis the
+     ground faces most, which costs a read of the clipmap's normal on steep
+     ground, and multiplies in the unit-mean colour instead: with no normal map,
+     hue is what tells moss from soil as bright.
 3. **Lighting** — `terrain_apply_lighting`, a trimmed fork of Bevy's
    `apply_pbr_lighting` (base layer only):
    - directional lights × CSM shadow (if any) × **field sun visibility**, with grazing
@@ -523,7 +525,6 @@ level steps, which a lower `vt_texels_per_frame` spreads across frames.
   same frame the requests are queued, and requests travel by extraction (§6.2).
 - **Avoid needless asset mutation.** `get_mut` on an image or material marks it
   changed (re-upload / bind-group rebuild); every sync checks before writing.
-- **Material ids are read NEAREST** — filtering a packed byte bands.
 - **Don't jitter splat bands with value noise** — thresholding lattice noise
   makes every material edge follow square cells. Use gradient noise if ever.
 - **Hex cells must span ~1 texture repeat** — smaller collapses to speckle in
@@ -580,9 +581,6 @@ The game's ordering of this work, and why, lives in its own plan (Totem's
 - **Specular anti-aliasing.** Roughness from normal variance (Toksvig) in the
   clipmap levels and detail normals, plus a geometric term from screen-space
   normal derivatives. Kills sparkle on rough ground, worst in VR.
-- **Simple's grain on cliffs.** It projects from above only, so it smears down
-  steep faces. One projection along the dominant axis keeps it to one sample;
-  measure it on a standalone headset first.
 - **Occlusion in the lit clipmap.** The composite samples the ORM's occlusion and
   drops it, so `TerrainShading::Simple` has none. Free per frame if applied to
   the indirect light in `lit_texel`.

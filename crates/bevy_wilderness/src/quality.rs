@@ -169,7 +169,7 @@ pub(crate) fn apply_terrain_fog(
     }
     let params = match fog.0.shadow {
         Some(_) => HeightFogParams::pooled(&fog.0, pool.surface()),
-        None => HeightFogParams::pooled(&fog.0.seen_from(eye.0, mist.0), pool.surface()),
+        None => HeightFogParams::pooled(&fog.0.seen_from(*eye, mist.0), pool.surface()),
     };
     if !fog.is_changed() && inline_fog.0 == params {
         return;

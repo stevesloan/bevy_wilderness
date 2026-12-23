@@ -5,8 +5,9 @@
 //! the fog's glow toward the sun by the viewer's own share on the CPU instead
 //! ([`HeightFog::seen_from`]) costs the GPU nothing: an eye in a ridge's shade
 //! looking toward a sun it can't see sees no glowing haze in front of the
-//! ridge. What it can't show is shade the eye isn't in: a shaded valley seen
-//! from the sun keeps its glow.
+//! ridge. The haze's even light past that shade stays lit, so far ground
+//! doesn't darken as the viewer steps into it. What it can't show is shade the
+//! eye isn't in: a shaded valley seen from the sun keeps its glow.
 //!
 //! [`HeightFog::shadow`]: crate::HeightFog::shadow
 //! [`HeightFog::seen_from`]: crate::HeightFog::seen_from
@@ -27,16 +28,28 @@ const STEP_GROWTH: f32 = 0.01;
 const RECHECK: f32 = 0.05;
 const RECHECK_ANGLE: f32 = 1e-4;
 
-/// The viewer's share of the sun past the terrain, 0..1. 1 without a CPU-side
+/// The sun the viewer sees past the terrain. All of it without a CPU-side
 /// heightmap or a sun.
 #[derive(Resource, Clone, Copy, PartialEq, Debug)]
-pub struct EyeSunlight(pub f32);
+pub struct EyeSunlight {
+    /// The share of the sun's disc, 0..1.
+    pub share: f32,
+    /// How long the shadow the viewer stands in is, metres: from the ground
+    /// that casts it to its end. 0 in full sun.
+    pub shade: f32,
+}
 
 impl Default for EyeSunlight {
     fn default() -> Self {
-        Self(1.0)
+        Self { share: 1.0, shade: 0.0 }
     }
 }
+
+/// No sun, and no end to the shade.
+const NIGHT: EyeSunlight = EyeSunlight {
+    share: 0.0,
+    shade: f32::MAX,
+};
 
 /// Where and toward what the last look was taken.
 #[derive(Default)]
@@ -76,45 +89,61 @@ pub(crate) fn update_eye_sunlight(
         return;
     }
     let field = clipmaps.iter().next().and_then(|clipmap| {
-        Heightfield::new(images.get(&clipmap.heightmap)?, clipmap.texel_size, clipmap.min, clipmap.max)
-            .map(|field| (field, clipmap.texel_size))
+        Heightfield::new(
+            images.get(&clipmap.heightmap)?,
+            clipmap.texel_size,
+            clipmap.min,
+            clipmap.max,
+        )
+        .map(|field| (field, clipmap.texel_size))
     });
     let Some((field, texel)) = field else {
-        eye.set_if_neq(EyeSunlight(1.0));
+        eye.set_if_neq(EyeSunlight::default());
         return;
     };
     last.0 = Some((at, to_sun));
-    eye.set_if_neq(EyeSunlight(sunlight(&field, texel, at, to_sun)));
+    eye.set_if_neq(sunlight(&field, texel, at, to_sun));
 }
 
 /// The share of the sun's disc seen from `eye` toward `to_sun` (unit) over
 /// `field`: how far the sun stands above the highest ground in its direction,
 /// across its disc's width. A flat world, as the shadow field is.
-fn sunlight(field: &Heightfield, texel: f32, eye: Vec3, to_sun: Vec3) -> f32 {
+fn sunlight(field: &Heightfield, texel: f32, eye: Vec3, to_sun: Vec3) -> EyeSunlight {
     let across = Vec2::new(to_sun.x, to_sun.z);
     let flat = across.length();
     if flat < 1e-4 {
-        return if to_sun.y > 0.0 { 1.0 } else { 0.0 };
+        return if to_sun.y > 0.0 { EyeSunlight::default() } else { NIGHT };
     }
     let direction = across / flat;
     let sun = to_sun.y.atan2(flat);
+    if sun < -SUN_RADIUS {
+        return NIGHT;
+    }
     let mut horizon = f32::NEG_INFINITY;
+    let mut shade = 0.0f32;
     let mut distance = texel.max(0.1);
     while distance < REACH {
         let point = eye.xz() + direction * distance;
         if !field.contains(Vec3::new(point.x, 0.0, point.y)) {
             break;
         }
-        horizon = horizon.max((field.height(point) - eye.y).atan2(distance));
-        if horizon > sun + SUN_RADIUS {
-            return 0.0;
-        }
+        let above = field.height(point) - eye.y;
+        let angle = above.atan2(distance);
+        horizon = horizon.max(angle);
+        // How far its shadow falls over level ground, by how much of the sun it
+        // hides, so the shade doesn't jump where another ridge's begins.
+        let hides = (0.5 + 0.5 * (angle - sun) / SUN_RADIUS).clamp(0.0, 1.0);
+        shade = shade.max(hides * above / sun.max(SUN_RADIUS).tan());
         distance += (distance * STEP_GROWTH).max(texel);
     }
     let edge = ((sun - horizon) / SUN_RADIUS).clamp(-1.0, 1.0);
     // The disc's area above the horizon, taken as a ramp: soft as the eye
     // crosses the shadow's edge, which is all it's for.
-    0.5 + 0.5 * edge
+    let share = 0.5 + 0.5 * edge;
+    EyeSunlight {
+        share,
+        shade: if share < 1.0 { shade.min(REACH) } else { 0.0 },
+    }
 }
 
 #[cfg(test)]
@@ -155,9 +184,30 @@ mod tests {
         let low_east = Vec3::new(1.0, 0.2, 0.0).normalize();
         let low_west = Vec3::new(-1.0, 0.2, 0.0).normalize();
         let high_east = Vec3::new(1.0, 5.0, 0.0).normalize();
-        assert_eq!(sunlight(&field, 1.0, eye, low_east), 0.0);
-        assert_eq!(sunlight(&field, 1.0, eye, low_west), 1.0);
-        assert_eq!(sunlight(&field, 1.0, eye, high_east), 1.0);
+        assert_eq!(sunlight(&field, 1.0, eye, low_east).share, 0.0);
+        assert_eq!(sunlight(&field, 1.0, eye, low_west), EyeSunlight::default());
+        assert_eq!(sunlight(&field, 1.0, eye, high_east), EyeSunlight::default());
+    }
+
+    #[test]
+    fn the_shade_is_as_long_as_the_wall_casts_it() {
+        let image = walled();
+        let field = Heightfield::new(&image, 1.0, 0.0, 100.0).unwrap();
+        let eye = Vec3::new(0.0, 2.0, 0.0);
+        let shade = |rise: f32| sunlight(&field, 1.0, eye, Vec3::new(1.0, rise, 0.0).normalize()).shade;
+        // The wall stands 18 m over the eye.
+        assert!((shade(0.2) - 90.0).abs() < 1.0, "{}", shade(0.2));
+        assert!(shade(0.1) > shade(0.2));
+    }
+
+    #[test]
+    fn night_has_no_sun() {
+        let image = walled();
+        let field = Heightfield::new(&image, 1.0, 0.0, 100.0).unwrap();
+        assert_eq!(
+            sunlight(&field, 1.0, Vec3::Y, Vec3::new(1.0, -0.2, 0.0).normalize()),
+            NIGHT
+        );
     }
 
     #[test]
@@ -169,7 +219,7 @@ mod tests {
         // bilinear filter between texels 41 and 42.
         let grazing = ((field.height(Vec2::new(10.0, 0.0)) - eye.y).atan2(10.0)).tan();
         let to_sun = Vec3::new(1.0, grazing, 0.0).normalize();
-        let share = sunlight(&field, 1.0, eye, to_sun);
+        let share = sunlight(&field, 1.0, eye, to_sun).share;
         assert!(share > 0.0 && share < 1.0, "{share}");
     }
 }

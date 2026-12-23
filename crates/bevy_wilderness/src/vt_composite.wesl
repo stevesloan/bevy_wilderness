@@ -1,7 +1,8 @@
 // Composites the terrain splat into one rectangle of a texture-clipmap level:
-// albedo + cavity into the first target, octahedral normal + roughness + packed
-// material ids into the second. Drawn as a fullscreen triangle clipped by the
-// viewport to the rectangle's slots in the level's array layer; see `vt.rs`.
+// albedo + cavity into the first target, octahedral normal + roughness into the
+// second, the layers' weights into the third. Drawn as a fullscreen triangle
+// clipped by the viewport to the rectangle's slots in the level's array layer;
+// see `vt.rs`.
 //
 // A fragment's world XZ is linear in its framebuffer position (`draw`), so the
 // derivatives the layer samples take span one level texel (plus the height it
@@ -132,11 +133,8 @@ struct SplatResult {
     color: vec3<f32>,
     normal: vec3<f32>,
     roughness: f32,
-    // Top-2 layer ids + blend, packed into 8 bits (2+2+4); the main pass
-    // unpacks it to blend per-material detail.
-    material_id: f32,
-    // How near each layer came to winning the height blend, summing to 1:
-    // filterable, for the main pass to draw the materials itself up close.
+    // How near each layer came to winning the height blend, summing to 1, for
+    // the main pass to draw the materials itself up close.
     weights: vec4<f32>,
 }
 
@@ -442,10 +440,6 @@ fn splat_terrain(
     var rough = 0.0;
     var bsum = 0.0;
     var shares = vec4<f32>(0.0);
-    var b0 = -1.0;
-    var i0 = 0u;
-    var b1 = -1.0;
-    var i1 = 0u;
     for (var i = 0u; i < MAX_LAYERS; i++) {
         let b = max(0.0, scores[i] - (maxs - COMPOSITE_DEPTH));
         rgb += colors[i] * b;
@@ -454,12 +448,6 @@ fn splat_terrain(
         rough += params.roughness[i] * b;
         bsum += b;
         shares[i] = max(0.0, scores[i] - (maxs - SHARE_DEPTH));
-        if b > b0 {
-            b1 = b0; i1 = i0;
-            b0 = b; i0 = i;
-        } else if b > b1 {
-            b1 = b; i1 = i;
-        }
     }
     let inv = 1.0 / max(bsum, 1e-4);
     rgb *= inv;
@@ -476,10 +464,6 @@ fn splat_terrain(
     out.color = rgb * tint;
     out.normal = normalize(nsum);
     out.roughness = (rough * inv) * orm.g;
-    // The blend `t2` (0..1) maps to a detail-normal lerp of 0..0.5 in the main pass.
-    let t2 = clamp(2.0 * b1 / max(b0 + b1, 1e-4), 0.0, 1.0);
-    let q = floor(t2 * 15.0 + 0.5);
-    out.material_id = (f32(i0) + f32(i1) * 4.0 + q * 16.0) / 255.0;
     out.weights = shares / max(dot(shares, vec4<f32>(1.0)), 1e-4);
     return out;
 }
@@ -591,7 +575,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> CompositeOutput {
     @if(VT_LIT) {
         out.albedo = vec4<f32>(lit_texel(world_xz, splat.normal, splat.color), spare);
     }
-    out.normal = vec4<f32>(oct_encode(splat.normal), splat.roughness, splat.material_id);
+    out.normal = vec4<f32>(oct_encode(splat.normal), splat.roughness, 1.0);
     out.weights = splat.weights;
     return out;
 }

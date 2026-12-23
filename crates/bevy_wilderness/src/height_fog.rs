@@ -104,25 +104,26 @@ impl HeightFog {
         self.density + self.molecule_density + self.aerosol_density > 0.0
     }
 
-    /// The fog where the viewer gets `eye` of the sun
-    /// ([`EyeSunlight`](crate::EyeSunlight)) and the mist around them `mist` of
-    /// it ([`MistSunlight`](crate::MistSunlight)), for when there's no shadow
-    /// volume to shade it point by point. The sun's glow and its part of the
-    /// haze are scaled by `eye`,
-    /// and the sun's even share of the mist's colour by `mist`, as the shader
+    /// The fog where the viewer sees `eye` of the sun and the mist around them
+    /// `mist` of it ([`MistSunlight`](crate::MistSunlight)), for when there's no
+    /// shadow volume to shade it point by point. The sun's glow is scaled by
+    /// `eye`, and its even share of the mist's colour by `mist`, as the shader
     /// does for shaded fog. The colour doesn't follow `eye`: the sun lights the
     /// mist alike from every side, so that would shift the fog's colour in
     /// every direction as the viewer steps into shade, while the glow changes
-    /// only toward the sun.
-    pub fn seen_from(&self, eye: f32, mist: f32) -> Self {
+    /// only toward the sun. Nor does the haze past the viewer's shade, which is
+    /// most of it but in thick air.
+    pub fn seen_from(&self, eye: crate::EyeSunlight, mist: f32) -> Self {
         let sun = self.sun_color.to_linear().to_vec3();
         let color = (self.color.to_linear().to_vec3() - (1.0 - mist) * sun * EVEN_SHARE).max(Vec3::ZERO);
-        let glow = sun * eye;
+        let glow = sun * eye.share;
+        let haze = self.molecule_density * self.molecule_extinction + Vec3::splat(self.aerosol_density);
+        let past_shade = (-haze * eye.shade).exp();
         Self {
             color: Color::linear_rgb(color.x, color.y, color.z),
             sun_color: Color::linear_rgb(glow.x, glow.y, glow.z),
-            haze_back: self.haze_back * eye,
-            haze_glow: self.haze_glow * eye,
+            haze_back: self.haze_back * past_shade.lerp(Vec3::ONE, eye.share),
+            haze_glow: self.haze_glow * eye.share,
             ..self.clone()
         }
     }

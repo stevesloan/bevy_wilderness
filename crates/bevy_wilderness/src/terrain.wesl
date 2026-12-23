@@ -60,8 +60,8 @@ import bevy_pbr::deferred::functions::deferred_output;
 // textureLoad, so no sampler. A stand-in while there's none, never read then.
 @group(constants::MATERIAL_BIND_GROUP) @binding(112) var surround_texture: texture_2d_array<f32>;
 // The texture clipmap (`vt.rs`): one layer per level, finest first, the last
-// covering the whole world. Albedo + cavity; octahedral normal + roughness +
-// packed material ids.
+// covering the whole world. Albedo + cavity; octahedral normal + roughness,
+// then as many layers again of the materials' weights.
 @group(constants::MATERIAL_BIND_GROUP) @binding(121) var vt_albedo_texture: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(122) var vt_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(123) var vt_normal_texture: texture_2d_array<f32>;
@@ -223,20 +223,6 @@ struct DetailParams {
 // per-frame free. Shares the heightmap sampler like the overlay.
 @if(WILDERNESS_STAMP)
 @group(constants::MATERIAL_BIND_GROUP) @binding(116) var stamp_texture: texture_2d<f32>;
-
-// Cheap per-point 2D hash in [0, 1)^2, seeded by world XZ. Used to stochastically
-// jitter the NEAREST material-id read so its RVT-texel grid dithers into fine
-// noise instead of a hard mosaic. Keyed on world position (not screen space) so
-// the pattern is locked to the surface — no temporal sizzle under head motion,
-// which matters here since there's no TAA to resolve it.
-fn hash22(p_world: vec2<f32>) -> vec2<f32> {
-    // Wrap to a 256 m tile first: `sin` on a raw far-from-origin coordinate loses
-    // the sub-metre precision the hash needs (it would band or flatten out in the
-    // distance). 256 m repeat is imperceptible at the ~5 cm cell size below.
-    let p = p_world - floor(p_world * (1.0 / 256.0)) * 256.0;
-    let r = vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3)));
-    return fract(sin(r) * 43758.5453);
-}
 
 // Fetch one heightmap texel, resolving out-of-range indices two ways: looping
 // (flags bit3) wraps toroidally so the far rings read the tiled heightmap;
@@ -726,7 +712,7 @@ struct VtSample {
     albedo: vec4<f32>,
     normal: vec3<f32>,
     roughness: f32,
-    // The finest level that covers this point, for the material-id read.
+    // The finest level that covers this point, for the weights.
     id_level: u32,
     // The texel size (m) of what was read, averaged over the levels blended.
     texel: f32,
@@ -857,6 +843,65 @@ fn weights_bspline(uv: vec2<f32>, layer: u32) -> vec4<f32> {
     return g0.y * (g0.x * t00 + g1.x * t10) + g1.y * (g0.x * t01 + g1.x * t11);
 }
 
+// The single-layer detail takes one layer and one projection, whichever leads,
+// and is weaker the nearer the runner-up: weak enough at a tie that the cut to
+// the other doesn't show, while a wide tie isn't bare.
+struct Leader {
+    index: u32,
+    strength: f32,
+}
+
+// How far ahead a leader's detail shows whole, and what's left of it at a tie: a
+// layer's edge follows the ground's own shapes, and hides itself better than a
+// projection's.
+const LEAD_DEPTH: f32 = 0.05;
+const LAYER_TIE: f32 = 0.7;
+const AXIS_TIE: f32 = 0.25;
+
+fn lead_strength(first: f32, second: f32, tie: f32) -> f32 {
+    return mix(tie, 1.0, saturate((first - second) / LEAD_DEPTH));
+}
+
+// The projection a surface with unit normal `n` faces most.
+fn leading_axis(n: vec3<f32>) -> Leader {
+    let a = abs(n);
+    let side = max(a.x, a.z);
+    let up = a.y >= side;
+    let next = select(max(a.y, min(a.x, a.z)), side, up);
+    return Leader(select(select(2u, 0u, a.x > a.z), 1u, up), lead_strength(max(a.y, side), next, AXIS_TIE));
+}
+
+// Ground whose triangles' normals have at least this y, 26 degrees, faces up.
+const SIDE_CHECK: f32 = 0.9;
+
+// `v` along `projection_basis(k)`'s u and v.
+fn onto_axis(v: vec3<f32>, k: u32) -> vec2<f32> {
+    return select(vec2<f32>(select(v.x, v.z, k == 0u), -v.y), v.xz, k == 1u);
+}
+
+// Where the clipmap's `level` holds `xz`: repeating, but for the whole-world
+// level of finite terrain.
+fn level_uv(xz: vec2<f32>, level: u32) -> vec2<f32> {
+    let uv = xz / dev.vt.levels[level].info.y + 0.5;
+    let whole = (flags & 8u) == 0u && level + 1u == dev.vt.count;
+    return select(uv, clamp(uv, vec2(0.0), vec2(1.0)), whole);
+}
+
+fn clipmap_normal(xz: vec2<f32>, level: u32) -> vec3<f32> {
+    return oct_decode(textureSampleLevel(vt_normal_texture, vt_sampler, level_uv(xz, level), level, 0.0).rg);
+}
+
+// The layer that shows most at `xz`, from one filtered read of the weights.
+fn leading_layer(xz: vec2<f32>, level: u32) -> Leader {
+    let w = textureSampleLevel(vt_normal_texture, vt_sampler, level_uv(xz, level), level + dev.vt.count, 0.0);
+    let more = max(w.xz, w.yw);
+    let less = min(w.xz, w.yw);
+    let top = max(more.x, more.y);
+    let next = max(min(more.x, more.y), max(less.x, less.y));
+    let id = select(select(3u, 2u, w.z == top), select(1u, 0u, w.x == top), more.x == top);
+    return Leader(id, lead_strength(1.0, next / max(top, 1e-4), LAYER_TIE));
+}
+
 // --- Hex tiling (near field) ---
 // The composite's (`vt_composite.wesl`), at the near tiling: each hex cell reads
 // the texture at its own offset, so the tile doesn't repeat across the ground.
@@ -943,6 +988,23 @@ fn detail_sample(
         }
     }
     return s;
+}
+
+// The micro tiling's grain is what it holds finer than this many of the near
+// tiling's texels.
+const GRAIN_TEXELS: f32 = 3.0;
+const GRAIN_MAX_GAIN: f32 = 2.5;
+
+// The brightness of one material's detail at mip `lod`, projected as
+// `detail_sample` does.
+fn detail_luma(layer: u32, pw: vec3<f32>, p: vec3<f32>, lod: f32) -> f32 {
+    var luma = 0.0;
+    for (var k = 0u; k < 3u; k++) {
+        if pw[k] > 0.0 {
+            luma += dot(textureSampleLevel(detail_albedo_array, detail_albedo_sampler, onto_axis(p, k), layer, lod).rgb, LUMA) * pw[k];
+        }
+    }
+    return luma;
 }
 
 // --- Cliffs ---
@@ -1124,36 +1186,36 @@ fn fragment(
     // shadow, which the clipmap holds already applied (`VT_LIT` in
     // `vt_composite.wesl`), per texel of its level.
     @if(WILDERNESS_SIMPLE && !PREPASS_PIPELINE) {
-        // Near the viewer, the dominant material's detail over the clipmap: its
-        // id from the finest level's packed byte, its colour around its own
-        // mean so the clipmap keeps the ground's.
+        // Near the viewer, the leading material's detail over the clipmap: its
+        // colour around its own mean, so the clipmap keeps the ground's.
         let simple_dist = distance(view.world_position, in.world_position.xyz);
         let simple_fade = 1.0 - smoothstep(detail.near, detail.far, simple_dist);
         let simple_dx = dpdx(in.world_position.xyz);
         let simple_dy = dpdy(in.world_position.xyz);
         var simple_lit = vt.albedo.rgb;
         if simple_fade > 0.001 {
-            let simple_jitter = hash22(in.world_position.xz) - 0.5;
-            let simple_level = dev.vt.levels[vt.id_level];
-            let simple_size = i32(dev.vt.size);
-            let simple_raw = vec2<i32>(floor(in.world_position.xz / simple_level.info.x + simple_jitter)) + simple_size / 2;
-            var simple_idx = ((simple_raw % simple_size) + simple_size) % simple_size;
-            if (flags & 8u) == 0u && vt.id_level + 1u == dev.vt.count {
-                simple_idx = clamp(simple_raw, vec2(0), vec2(simple_size - 1));
-            }
-            let simple_id = u32(textureLoad(vt_normal_texture, simple_idx, vt.id_level, 0).a * 255.0 + 0.5) & 3u;
+            let simple_layer = leading_layer(in.world_position.xz, vt.id_level);
+            let simple_id = simple_layer.index;
             // The grain alone: the detail's normal map and ORM cost a standalone
             // headset more than the relief they add at this tier.
             let simple_scale = 1.0 / detail.layer_tiling[simple_id];
-            let simple_uv = in.world_position.xz * simple_scale;
+            // Down a face, projected from its side. The triangle's own slope
+            // costs nothing and only says where the smooth normal is worth a
+            // read: the projection would change at triangles' edges by it.
+            var simple_axis = Leader(1u, 1.0);
+            let simple_face = cross(simple_dx, simple_dy);
+            if abs(simple_face.y) < SIDE_CHECK * length(simple_face) {
+                simple_axis = leading_axis(clipmap_normal(in.world_position.xz, vt.id_level));
+            }
+            let simple_uv = onto_axis(in.world_position.xyz, simple_axis.index) * simple_scale;
             let simple_detail = textureSampleGrad(
                 detail_albedo_array, detail_albedo_sampler,
-                simple_uv, simple_id, simple_dx.xz * simple_scale, simple_dy.xz * simple_scale,
+                simple_uv, simple_id, onto_axis(simple_dx, simple_axis.index) * simple_scale, onto_axis(simple_dy, simple_axis.index) * simple_scale,
             ).rgb;
             let simple_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
             let simple_mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, simple_uv, simple_id, simple_lod).rgb;
             let simple_grain = min(simple_detail / max(simple_mean, vec3<f32>(1e-4)), vec3<f32>(3.0));
-            simple_lit *= mix(vec3<f32>(1.0), simple_grain, detail.albedo_strength * simple_fade);
+            simple_lit *= mix(vec3<f32>(1.0), simple_grain, detail.albedo_strength * simple_fade * simple_layer.strength * simple_axis.strength);
         }
         var simple_color = simple_lit * view.exposure;
         if fog.density + fog.molecule_density + fog.aerosol_density > 0.0 {
@@ -1196,12 +1258,7 @@ fn fragment(
     if layered_near || maybe_cliff {
         // The clipmap supplies the layers' weights, from the finest level
         // covering this point.
-        let level = dev.vt.levels[vt.id_level];
-        var share_uv = in.world_position.xz / level.info.y + 0.5;
-        if (flags & 8u) == 0u && vt.id_level + 1u == dev.vt.count {
-            share_uv = clamp(share_uv, vec2(0.0), vec2(1.0));
-        }
-        let weights = weights_bspline(share_uv, vt.id_level + dev.vt.count);
+        let weights = weights_bspline(level_uv(in.world_position.xz, vt.id_level), vt.id_level + dev.vt.count);
         // Each layer's height-blend score below the winner's, and from that its
         // share of the clipmap's colour.
         let top_weight = max(max(weights.x, weights.y), max(weights.z, weights.w));
@@ -1226,29 +1283,17 @@ fn fragment(
     var rough = vt.roughness;
     var ao = 1.0;
     if detail_fade > 0.001 && (flags & 4u) != 0u {
-        // Single-layer detail (standalone): the dominant material's grain over the
-        // clipmap. Its id is packed (2+2+4 bits) in the clipmap normal's alpha, so
-        // it's read NEAREST from the finest level covering this point, jittered
-        // ±0.5 texel by a world-locked hash: a stochastic stand-in for the
-        // bilinear filter the packed byte can't take.
-        let jitter = hash22(in.world_position.xz) - 0.5;
-        let id_level = dev.vt.levels[vt.id_level];
-        let vt_size = i32(dev.vt.size);
-        let mid_raw = vec2<i32>(floor(in.world_position.xz / id_level.info.x + jitter)) + vt_size / 2;
-        // Every level wraps toroidally; only the finite whole-world level
-        // clamps, so an edge texel doesn't read the far side of the world.
-        var mid_idx = ((mid_raw % vt_size) + vt_size) % vt_size;
-        if (flags & 8u) == 0u && vt.id_level + 1u == dev.vt.count {
-            mid_idx = clamp(mid_raw, vec2(0), vec2(vt_size - 1));
-        }
-        let mid = u32(textureLoad(vt_normal_texture, mid_idx, vt.id_level, 0).a * 255.0 + 0.5);
-        let id0 = mid & 3u;
+        // Single-layer detail (standalone): the leading material's grain over the
+        // clipmap.
+        let leading = leading_layer(in.world_position.xz, vt.id_level);
+        let id0 = leading.index;
+        let single_fade = detail_fade * leading.strength;
 
         // The clipmap already holds this albedo array blended at macro tiling, so
         // the detail must contribute *variation*, not colour, or the two multiply
         // into albedo squared. The coarsest mip is the layer's own mean, so the
         // grain is unit-mean by construction.
-        let strength = detail.layer_normal[id0] * detail.normal_strength * detail_fade;
+        let strength = detail.layer_normal[id0] * detail.normal_strength * single_fade;
         let scale = 1.0 / detail.layer_tiling[id0];
         let da_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
         let d = detail_sample(
@@ -1262,9 +1307,9 @@ fn fragment(
         // per-channel ratio amplified grass's near-zero blue up to ~6× and tinted
         // rock purple. Brightness can't change hue.
         let grain = min(dot(d.albedo, LUMA) / max(dot(da_avg, LUMA), 1e-4), 3.0);
-        albedo *= mix(1.0, grain, detail.albedo_strength * detail_fade);
-        rough = mix(vt.roughness, d.orm.g * detail.layer_roughness[id0], detail_fade);
-        ao = mix(1.0, d.orm.r, detail_fade);
+        albedo *= mix(1.0, grain, detail.albedo_strength * single_fade);
+        rough = mix(vt.roughness, d.orm.g * detail.layer_roughness[id0], single_fade);
+        ao = mix(1.0, d.orm.r, single_fade);
     } else if detail_fade > 0.001 {
         // The near field, drawn from the materials themselves: each layer's full
         // albedo, normal and roughness at its real-scale tiling, height-blended
@@ -1272,6 +1317,7 @@ fn fragment(
         // colour supplies the macro variation the near colour carries.
         let mean_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
         let micro_fade = (1.0 - smoothstep(detail.micro_near, detail.micro_far, cam_dist)) * detail.micro_strength;
+        let footprint_m = max(length(world_dx), length(world_dy));
         var samples: array<DetailSample, 4>;
         var scores = array<f32, 4>(-1e9, -1e9, -1e9, -1e9);
         var top = -1e9;
@@ -1287,8 +1333,9 @@ fn fragment(
             );
             let mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, vec2(0.5), i, mean_lod);
             macro_mean += mean.rgb * shares[i];
-            // The same material at a much smaller tiling, for its relief only:
-            // its colour would lay a second pattern over the material's own.
+            // The same material at a much smaller tiling, for its relief and
+            // for the grain finer than the texels above. The rest of its colour
+            // would lay a second pattern over the material's own.
             if detail.layer_micro[i] > 0.0 && micro_fade > 0.001 {
                 let micro_scale = 1.0 / detail.layer_micro[i];
                 let micro = detail_sample(
@@ -1296,6 +1343,11 @@ fn fragment(
                     normalize(samples[i].normal), detail.layer_normal[i] * detail.normal_strength * micro_fade, false,
                 );
                 samples[i].normal = micro.normal;
+                let texels = f32(textureDimensions(detail_albedo_array).x);
+                let coarse = max(GRAIN_TEXELS * detail.layer_tiling[i] / texels, footprint_m);
+                let blurred = detail_luma(i, pw, in.world_position.xyz * micro_scale, log2(coarse * micro_scale * texels));
+                let grain = clamp(dot(micro.albedo, LUMA) / max(blurred, 1e-4), 1.0 / GRAIN_MAX_GAIN, GRAIN_MAX_GAIN);
+                samples[i].albedo *= mix(1.0, grain, micro_fade);
                 // Blend on the fine relief too: a large tiling's height changes
                 // over metres, and an edge that follows it is one smooth cut.
                 samples[i].height = mix(samples[i].height, micro.height, 0.5 * micro_fade);
