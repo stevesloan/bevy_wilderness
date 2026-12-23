@@ -389,7 +389,16 @@ There are **no realtime shadow passes in normal rendering** — terrain is
    derivatives, widened toward the major by at most `VT_MAX_ANISO` (4), so
    grazing ground keeps some sharpness at the cost of slight aliasing along
    the view. Then the ground's sun visibility from the shadow field (§7).
-2. **Near field**, faded by camera distance (`DetailConfig.near/far`) and
+2. **Cliffs**, on `TerrainShading::Full` only, at any distance. The clipmap is
+   drawn from above, so its texels stretch down a steep face and blur it. Where
+   the smooth normal is steeper than about 37° (whole by 53°), `cliff_sample`
+   reads the layers again from the side, at the clipmap's own tiling: once at the
+   pixel's sharpness and once at the texels'. The first over the second is the
+   brightness the texels lost, multiplied back into the clipmap's colour, and the
+   normal comes with it. To spare flat ground the smooth normal's reads, a pixel
+   is first tested by its triangle's slope and the clipmap's normal, whichever is
+   steeper: by the triangle's alone, the detail stops at some triangles' edges.
+3. **Near field**, faded by camera distance (`DetailConfig.near/far`) and
    skipped past `far` (derivatives hoisted out of the branch). Two paths:
    - **Two-layer detail (desktop): drawn from the materials.** Reads the layers'
      weights from the normal array's second half (B-spline filtered, so the
@@ -408,12 +417,13 @@ There are **no realtime shadow passes in normal rendering** — terrain is
      layers' weights with one filtered fetch, and multiplies the leading
      material's **unit-mean** brightness (`da / da_mean`) into the clipmap's
      albedo, at the material's `detail_tiling`, weaker where the next comes
-     level so the cut between two doesn't show. The full shader adds its normal
+     level to soften the cut between two; where they differ much it still shows,
+     as a ragged line along the weights' texels. The full shader adds its normal
      and ORM, biplanar on steep ground. Simple projects along the one axis the
      ground faces most, which costs a read of the clipmap's normal on steep
      ground, and multiplies in the unit-mean colour instead: with no normal map,
      hue is what tells moss from soil as bright.
-3. **Lighting** — `terrain_apply_lighting`, a trimmed fork of Bevy's
+4. **Lighting** — `terrain_apply_lighting`, a trimmed fork of Bevy's
    `apply_pbr_lighting` (base layer only):
    - directional lights × CSM shadow (if any) × **field sun visibility**, with grazing
      specular suppressed on rough ground (dry terrain shouldn't look wet at
@@ -437,7 +447,7 @@ There are **no realtime shadow passes in normal rendering** — terrain is
    directional term only. **Re-check it on every Bevy upgrade** against
    `pbr_functions.wesl` (0.20 inserted rect area lights into the cluster
    ranges; terrain does not receive rect lights).
-4. Deferred builds write `deferred_output` instead of lighting.
+5. Deferred builds write `deferred_output` instead of lighting.
 
 **Debug views** (`TerrainDebugView`, any build). Cavity and sun visibility
 show a channel as grayscale, unlit. The rest measure what the shading costs on
