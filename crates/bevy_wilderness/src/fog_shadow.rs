@@ -41,7 +41,7 @@ use bevy::{
 use crate::{HeightFogParams, SunShadowParams, TerrainFog, TerrainSunShadow};
 
 const VOLUME_FORMAT: TextureFormat = TextureFormat::R16Float;
-/// 32 bits: slices add to it one after another, and each one's share is small.
+/// 32 bits: slices add to it one after another, and each one's part is small.
 const CARRIED_FORMAT: TextureFormat = TextureFormat::Rgba32Float;
 /// Metres the viewer moves before the volume is filled again. Fog starts
 /// metres from the eye, so this much is under a texel of it.
@@ -435,7 +435,8 @@ fn fill_volume(
             },
         })
     };
-    // The first slice is the fog's start: nothing shaded yet.
+    // The first slice is the fog's start, with no fog yet to shade: never read
+    // (`fog_sunlit_share`).
     drop(encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("fog_shadow_volume_start"),
         color_attachments: &[attachment(

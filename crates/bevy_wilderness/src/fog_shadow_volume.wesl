@@ -1,8 +1,8 @@
 // Fills one distance slice of the fog shadow volume (`fog_shadow.rs`, and
 // `fog_functions.wesl` for its layout): per direction from the viewer, the
-// share of the fog's light toward the eye that the terrain's shadow has taken
-// by that distance. Each slice adds its own stretch of ray to the one before,
-// carried between passes in `carried`.
+// share of the light of the fog out to that distance that the terrain's shadow
+// takes. Each slice adds its own stretch of ray to the ones before, carried
+// between passes in `carried`.
 
 import bevy_wilderness::fog_functions::{
     HeightFog, fog_shadow_margin, green_depth, layers_along, mist_pooled, pooled_mist, sunlit_between,
@@ -25,8 +25,9 @@ struct Bake {
 @group(0) @binding(2) var field_sampler: sampler;
 // The mist's pool (`mist_pool.rs`), read with the field's sampler.
 @group(0) @binding(3) var mist_pool: texture_2d<f32>;
-// The slice before: r the share so far, g the shadow margin where it ended, b
-// a pooled mist's optical depth to there.
+// The slices before: r the fog's light the shadow has taken so far, g the shadow
+// margin where they ended, b a pooled mist's optical depth to there, a all the
+// fog's light so far.
 @group(1) @binding(0) var carried: texture_2d<f32>;
 
 // A point under the ground takes its column's margin at the surface
@@ -42,6 +43,9 @@ fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32(index >> 1u), f32(index & 1u)) * 2.0;
     return vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
 }
+
+// The share of what's behind it that the least fog worth shading hides.
+const LEAST_FOG: f32 = 1e-4;
 
 struct Slice {
     @location(0) volume: vec4<f32>,
@@ -93,6 +97,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> Slice {
     let far = f32(bake.slice) / last;
     var before = reach * near * near;
     var shaded = 0.0;
+    var fogged = 0.0;
     var margin_before = 0.0;
     var pooled_before = 0.0;
     if bake.slice == 1u {
@@ -102,8 +107,10 @@ fn fragment(@builtin(position) position: vec4<f32>) -> Slice {
         shaded = previous.r;
         margin_before = previous.g;
         pooled_before = previous.b;
+        fogged = previous.a;
     }
     let pooled = mist_pooled(fog) && fog.density > 0.0;
+    var shade = 0.0;
     for (var i = 1u; i <= bake.steps; i++) {
         let w = mix(near, far, f32(i) / f32(bake.steps));
         let end = reach * w * w;
@@ -121,9 +128,14 @@ fn fragment(@builtin(position) position: vec4<f32>) -> Slice {
             stretch += mist * fog.extinction.y;
             pooled_before += mist;
         }
-        shaded += exp(-depth) * (1.0 - exp(-stretch)) * (1.0 - sunlit_between(margin_before, margin));
+        let light = exp(-depth) * (1.0 - exp(-stretch));
+        shade = 1.0 - sunlit_between(margin_before, margin);
+        fogged += light;
+        shaded += light * shade;
         before = end;
         margin_before = margin;
     }
-    return Slice(vec4<f32>(shaded, 0.0, 0.0, 1.0), vec4<f32>(shaded, margin_before, pooled_before, 1.0));
+    // With too little fog so far to divide by, the shade here.
+    let share = select(shade, shaded / max(fogged, LEAST_FOG), fogged > LEAST_FOG);
+    return Slice(vec4<f32>(share, 0.0, 0.0, 1.0), vec4<f32>(shaded, margin_before, pooled_before, fogged));
 }

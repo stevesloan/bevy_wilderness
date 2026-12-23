@@ -250,8 +250,10 @@ fn sunlit_between(a: f32, b: f32) -> f32 {
 }
 
 // The fog shadow volume (`fog_shadow.rs`): around the viewer, for each
-// direction and distance, the share of the fog's light toward the eye that the
-// terrain's shadow takes, summed from the fog's start out to that distance.
+// direction and distance, the share of the light of the fog between that the
+// terrain's shadow takes. A share, not the light taken: a pixel would have to
+// divide that by its own fog, exact where the volume is filtered and its pooled
+// mist read at fewer points, and the difference streaks the mist's top.
 // World-aligned, so turning the head changes nothing in it, and both eyes read
 // the one volume. x is the azimuth, wrapping; y the elevation, straight down to
 // straight up, its rows closest together at the horizon; z the distance, as the
@@ -313,8 +315,9 @@ fn fog_shadow_margin(
 
 // The share of the fog's light between cam_pos and world_pos that the sun
 // reaches, from the fog shadow volume, in green, the channel visibility is
-// quoted for. `layers` are the ray's, from `fog_layers` or `height_fog_layers`. The volume is centred on the viewer and read as if on cam_pos:
-// an eye's few centimetres from it don't show in fog that starts metres away.
+// quoted for. `layers` are the ray's, from `fog_layers` or `height_fog_layers`.
+// The volume is centred on the viewer and read as if on cam_pos: an eye's few
+// centimetres from it don't show in fog that starts metres away.
 // `volume_sampler` must be linear and repeat in x. 1 with no volume: without
 // one, the fog's parameters carry the terrain's shade as a whole
 // (`HeightFog::seen_from`).
@@ -335,20 +338,29 @@ fn fog_sunlit_share(
     let dir = ray / max(d, 1e-4);
     let skipped = min(fog.start, d);
     let dist = min(d - skipped, fog.max_distance);
-    let total = 1.0 - exp(-green_depth(fog, layers));
-    if total <= 1e-6 {
-        return 1.0;
-    }
     let reach = shadow_volume_reach(fog, params);
     let size = vec3<f32>(textureDimensions(volume));
+    // The first slice is the fog's start, with no fog yet to be shaded: nearer
+    // than the second, what that holds.
+    let along = max(sqrt(min(dist / reach, 1.0)), 1.0 / (size.z - 1.0));
     // Texel centres hold the first and last row and slice; the azimuth wraps.
     let at = vec3<f32>(
         atan2(dir.z, dir.x) / 6.2831853 + 0.5,
         (shadow_volume_row(dir.y) * 0.5 + 0.5) * (size.y - 1.0) / size.y + 0.5 / size.y,
-        sqrt(min(dist / reach, 1.0)) * (size.z - 1.0) / size.z + 0.5 / size.z,
+        along * (size.z - 1.0) / size.z + 0.5 / size.z,
     );
-    let shaded = textureSampleLevel(volume, volume_sampler, at, 0.0).r;
-    return clamp(1.0 - shaded / total, 0.0, 1.0);
+    var shaded = textureSampleLevel(volume, volume_sampler, at, 0.0).r;
+    if dist > reach {
+        // Of the fog out to `reach`, and past it none is shaded. A pool lies
+        // within the terrain, so all of its mist is this side.
+        var near = layers_along(fog, cam_pos.y + dir.y * skipped, reach, dir.y);
+        if mist_pooled(fog) {
+            near.x = layers.x;
+        }
+        let total = 1.0 - exp(-green_depth(fog, layers));
+        shaded *= min((1.0 - exp(-green_depth(fog, near))) / max(total, 1e-6), 1.0);
+    }
+    return 1.0 - shaded;
 }
 
 // `color`, exposed by `exposure`, as seen from cam_pos through the fog to world_pos.
