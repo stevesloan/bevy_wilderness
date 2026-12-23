@@ -27,6 +27,15 @@ const STEP_GROWTH: f32 = 0.01;
 /// Metres the viewer moves, or radians the sun turns, before looking again.
 const RECHECK: f32 = 0.05;
 const RECHECK_ANGLE: f32 = 1e-4;
+/// The sunlight moves in steps this size, too small to see: every change is
+/// written to every fogged material.
+const STEP: f32 = 1.0 / 64.0;
+/// The shade's length moves in steps of this share of it: what the fog takes
+/// from it, `exp(-haze * shade)`, then moves by about [`STEP`] at most, however
+/// thick the haze.
+const SHADE_STEP: f32 = 0.04;
+/// The least step of the shade's length, metres.
+const MIN_SHADE_STEP: f32 = 1.0;
 
 /// The sun the viewer sees past the terrain. All of it without a CPU-side
 /// heightmap or a sun.
@@ -42,6 +51,17 @@ pub struct EyeSunlight {
 impl Default for EyeSunlight {
     fn default() -> Self {
         Self { share: 1.0, shade: 0.0 }
+    }
+}
+
+impl EyeSunlight {
+    /// Whether it differs from what's `shown` by enough to see. Full sun and
+    /// none are always shown as they are.
+    fn shows_against(self, shown: Self) -> bool {
+        let whole = self.share == 0.0 || self.share == 1.0;
+        (whole && self.share != shown.share)
+            || (self.share - shown.share).abs() >= STEP
+            || (self.shade - shown.shade).abs() >= (shown.shade * SHADE_STEP).max(MIN_SHADE_STEP)
     }
 }
 
@@ -102,7 +122,10 @@ pub(crate) fn update_eye_sunlight(
         return;
     };
     last.0 = Some((at, to_sun));
-    eye.set_if_neq(sunlight(&field, texel, at, to_sun));
+    let seen = sunlight(&field, texel, at, to_sun);
+    if seen.shows_against(*eye) {
+        *eye = seen;
+    }
 }
 
 /// The share of the sun's disc seen from `eye` toward `to_sun` (unit) over
@@ -198,6 +221,33 @@ mod tests {
         // The wall stands 18 m over the eye.
         assert!((shade(0.2) - 90.0).abs() < 1.0, "{}", shade(0.2));
         assert!(shade(0.1) > shade(0.2));
+    }
+
+    #[test]
+    fn moving_in_shade_shows_only_now_and_then() {
+        let image = walled();
+        let field = Heightfield::new(&image, 1.0, 0.0, 100.0).unwrap();
+        let to_sun = Vec3::new(1.0, 0.2, 0.0).normalize();
+        let mut shown = EyeSunlight::default();
+        let mut changes = 0;
+        // Down 5 m, a centimetre at a time: 25 m of shade.
+        for step in 0..500 {
+            let seen = sunlight(&field, 1.0, Vec3::new(0.0, 7.0 - step as f32 * 0.01, 0.0), to_sun);
+            if seen.shows_against(shown) {
+                shown = seen;
+                changes += 1;
+            }
+            assert!((seen.shade - shown.shade).abs() < 4.0, "{seen:?} shown as {shown:?}");
+        }
+        assert!((2..20).contains(&changes), "{changes} changes");
+    }
+
+    #[test]
+    fn leaving_the_shade_leaves_none_of_it() {
+        let nearly = EyeSunlight { share: 0.995, shade: 0.5 };
+        assert!(EyeSunlight::default().shows_against(nearly));
+        assert!(!EyeSunlight::default().shows_against(EyeSunlight::default()));
+        assert!(!NIGHT.shows_against(NIGHT));
     }
 
     #[test]
