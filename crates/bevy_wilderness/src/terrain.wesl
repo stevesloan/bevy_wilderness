@@ -906,9 +906,14 @@ fn leading_layer(xz: vec2<f32>, level: u32) -> Leader {
 // The composite's (`vt_composite.wesl`), at the near tiling: each hex cell reads
 // the texture at its own offset, so the tile doesn't repeat across the ground.
 
-fn hex_hash(p: vec2<f32>) -> vec2<f32> {
-    let r = vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3)));
-    return fract(sin(r) * 43758.5453);
+// In integers, as every cell around a corner works its offset out again: a hash
+// that rounds differently in one of them cuts the texture along that cell's edge.
+fn hex_hash(corner: vec2<f32>) -> vec2<f32> {
+    let c = bitcast<vec2<u32>>(vec2<i32>(corner)) * vec2<u32>(0x8da6b343u, 0xd8163841u);
+    var h = c.x ^ c.y;
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h ^= h >> 16u;
+    return vec2<f32>(f32(h & 0xffffu), f32(h >> 16u)) / 65536.0;
 }
 
 struct HexTaps {
@@ -1252,9 +1257,11 @@ fn fragment(
     var shares = vec4<f32>(0.0);
     var lead = vec4<f32>(-SHARE_DEPTH);
     let layered_near = detail_fade > 0.001 && (flags & 4u) == 0u;
-    // By the triangle's own slope, which costs no reads: a little generous, as
-    // the smooth normal decides below.
-    let maybe_cliff = abs(normalize(cross(world_dx, world_dy)).y) < CLIFF_START + 0.05 && dev.debug_view != 4u;
+    // By the triangle's own slope and the clipmap's, which cost no reads: a little
+    // generous, as the smooth normal decides below. By the triangle's alone, the
+    // cliff detail stops short at some triangles' edges.
+    let face_y = min(abs(normalize(cross(world_dx, world_dy)).y), base_normal.y);
+    let maybe_cliff = face_y < CLIFF_START + 0.05 && dev.debug_view != 4u;
     if layered_near || maybe_cliff {
         // The clipmap supplies the layers' weights, from the finest level
         // covering this point.

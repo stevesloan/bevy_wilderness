@@ -275,9 +275,14 @@ fn cavity_at(world_xz: vec2<f32>, origin_h: f32) -> f32 {
 
 // --- Stochastic hex tiling (Mikkelsen) ---
 
-fn hex_hash(p: vec2<f32>) -> vec2<f32> {
-    let r = vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3)));
-    return fract(sin(r) * 43758.5453);
+// In integers, as every cell around a corner works its offset out again: a hash
+// that rounds differently in one of them cuts the texture along that cell's edge.
+fn hex_hash(corner: vec2<f32>) -> vec2<f32> {
+    let c = bitcast<vec2<u32>>(vec2<i32>(corner)) * vec2<u32>(0x8da6b343u, 0xd8163841u);
+    var h = c.x ^ c.y;
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h ^= h >> 16u;
+    return vec2<f32>(f32(h & 0xffffu), f32(h >> 16u)) / 65536.0;
 }
 
 fn triangle_grid(

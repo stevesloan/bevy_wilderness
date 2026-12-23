@@ -529,6 +529,9 @@ level steps, which a lower `vt_texels_per_frame` spreads across frames.
   makes every material edge follow square cells. Use gradient noise if ever.
 - **Hex cells must span ~1 texture repeat** — smaller collapses to speckle in
   the minified composite, larger shows repetition.
+- **Hash hex corners in integers.** Every cell around a corner works out its
+  offset again, and `fract(sin(x) * 43758.5)` turns a last-bit difference in how
+  a GPU rounds each into another offset: the texture is cut along that edge.
 - **Shadow bake camera up is −Z**; `+Z` rotates the field 180°.
 - Holes, the shadow field, the clipmap and fog are view-independent — safe for
   stereo, provided the clipmap's `target` is the head, not an eye.
