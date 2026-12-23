@@ -309,8 +309,8 @@ fn fog_shadow_margin(
     }
     let field_sample = textureSampleLevel(field, field_sampler, uv, 0.0);
     let penumbra = max(field_sample.g * params.penumbra_per_metre, MIN_PENUMBRA);
-    let height = max(world_pos.y - params.height_bias, field_sample.b + 2.0 * MIN_PENUMBRA);
-    return (height - field_sample.r) / penumbra;
+    let above = world_pos.y - (field_sample.r + params.height_bias);
+    return max(above, 2.0 * MIN_PENUMBRA - field_sample.b) / penumbra;
 }
 
 // The share of the fog's light between cam_pos and world_pos that the sun

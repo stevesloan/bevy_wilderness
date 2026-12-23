@@ -65,12 +65,12 @@ fn sun_visibility_at(
     return smoothstep(-penumbra, penumbra, height - ceiling);
 }
 
-// `sun_visibility_at` for the terrain's own surface. Tests the column's ground
-// as the field recorded it (B) rather than a rendered height: distant terrain
-// LODs sit below the true surface at peaks, under a lit column's ceiling (its
-// own ground), and would read as shadowed. Both heights come from the same
-// fetch and filter, so a lit column is exactly at its ceiling, and `lift` takes
-// it from the penumbra's midpoint into full sun.
+// `sun_visibility_at` for the terrain's own surface. Takes the depth of the
+// column's ground under its ceiling as the field recorded it (B) rather than a
+// rendered height: distant terrain LODs sit below the true surface at peaks,
+// under a lit column's ceiling (its own ground), and would read as shadowed. A
+// lit column's depth is 0, and `lift` takes it from the penumbra's midpoint
+// into full sun.
 fn ground_sun_visibility_at(
     field: texture_2d<f32>,
     field_sampler: sampler,
@@ -80,7 +80,7 @@ fn ground_sun_visibility_at(
 ) -> f32 {
     let field_sample = textureSampleLevel(field, field_sampler, uv, 0.0);
     let penumbra = max(field_sample.g * params.penumbra_per_metre, MIN_PENUMBRA);
-    return smoothstep(-penumbra, penumbra, field_sample.b - field_sample.r + lift);
+    return smoothstep(-penumbra, penumbra, lift - field_sample.b);
 }
 
 // How far `world_pos` is above the terrain's shadow ceiling, in penumbra

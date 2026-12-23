@@ -130,11 +130,13 @@ fn shadow_ceiling(world_xz: vec2<f32>) -> vec2<f32> {
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let shadow = shadow_ceiling(in.world_position.xz);
-    // R and B are biased by `minmax.x - 1` so R is always >= 1: the bake's
-    // readiness sentinel treats an all-zero readback as "not drawn yet", and a
-    // legitimately zero height would read as a stall forever. B is the column's
-    // own ground, which R equals wherever the column is lit.
+    // R is biased by `minmax.x - 1` so it is always >= 1: the bake's readiness
+    // sentinel treats an all-zero readback as "not drawn yet", and a legitimately
+    // zero height would read as a stall forever. B is how deep the column's own
+    // ground lies in shadow, 0 wherever it is lit. It can't be left to readers to
+    // subtract: a half float holds a height of 1 km in 0.5 m steps, twice the
+    // narrowest penumbra, which stripes ground the sun grazes.
     let bias = minmax.x - 1.0;
     let ground = terrain_height(in.world_position.xz);
-    return vec4<f32>(shadow.x - bias, shadow.y, ground - bias, stamp);
+    return vec4<f32>(shadow.x - bias, shadow.y, shadow.x - ground, stamp);
 }

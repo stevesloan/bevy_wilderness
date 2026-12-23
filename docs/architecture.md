@@ -317,7 +317,7 @@ and 3 hex taps × 3 textures × 4 layers.
 
 | Target | Format | Size | Channels |
 | ------ | ------ | ---- | -------- |
-| sun shadow | `Rgba16Float` | `sun_shadow_size`² | r shadow ceiling · g distance to occluder · b the column's own ground (r and b biased) |
+| sun shadow | `Rgba16Float` | `sun_shadow_size`² | r shadow ceiling · g distance to occluder · b how far the column's own ground lies below the ceiling (r biased) |
 
 **Shadow ceiling** (`shadow_ceiling`). For each column, the height below which
 the terrain shadows it (and the occluder distance for penumbra width) — §7. A
@@ -358,12 +358,13 @@ There are **no realtime shadow passes in normal rendering** — terrain is
 
 - **On the terrain:** the same shadow-ceiling field as meshes (below)
   multiplies only the direct sun term, so shadowed valleys keep sky light and
-  ground and players always agree. The ground tests the height the field
-  recorded for its column (channel b), not its rendered height
+  ground and players always agree. The ground takes the depth in shadow the
+  field recorded for its column (channel b), not its rendered height
   (`ground_sun_visibility_at`): distant rings sit below the true surface at
   peaks, under a lit column's ceiling (its own ground), and would read as
-  shadowed. Both heights come from one fetch and filter, so a lit column sits
-  exactly at its ceiling, lifted past the penumbra's midpoint into full sun.
+  shadowed. A lit column's depth is 0, lifted past the penumbra's midpoint into
+  full sun. The bake subtracts, not the reader: half floats hold a height of
+  1 km in 0.5 m steps, which striped ground the sun grazes.
   The field is coarser than the clipmap; its penumbra widens with occluder
   distance, which hides that at range. Raise `sun_shadow_size` if near ridges
   read too soft.
