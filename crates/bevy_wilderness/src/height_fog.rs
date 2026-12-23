@@ -200,6 +200,17 @@ impl HeightFogParams {
         params
     }
 
+    /// Whether the terrain's shadow in the fog is read from
+    /// [`FogShadowVolume`](crate::FogShadowVolume).
+    pub fn is_shadowed(&self) -> bool {
+        self.shadowed != 0
+    }
+
+    /// Points a sight line reads the pooled mist at, `None` with it unpooled.
+    pub fn pool_steps(&self) -> Option<u32> {
+        self.is_pooled().then_some(self.pool_steps)
+    }
+
     /// Whether the mist is pooled: [`MistPoolMap`](crate::MistPoolMap) is read.
     pub fn is_pooled(&self) -> bool {
         self.pool_inv_size.x > 0.0

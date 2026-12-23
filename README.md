@@ -121,7 +121,8 @@ terrain (world footprint is unchanged).
 ## Height fog
 
 Analytic height fog, per pixel in the terrain's shader, with no pass of its own, so
-it's the same on flatscreen and standalone VR and leaves MSAA free. Set the
+it's the same on flatscreen and standalone VR and leaves MSAA free. `Simple` terrain
+works it out per vertex instead, but for a shadow volume. Set the
 `TerrainFog` resource (a `HeightFog`) for its look:
 
 - **Two layers.** Mist (`density`, `falloff`) thins with altitude and pools in
@@ -139,7 +140,7 @@ or lowered by `level`, is the surface it pools to, even under it and thinning by
 `falloff` above. The map (`MistPoolMap`) is made on the CPU from the clipmap's
 heightmap, so it needs the heightmap's data kept there; there's no mist past the
 heightmap. A sight line reads it at `pool_steps` points, a texture fetch each per
-fogged pixel; 3 is the least.
+fogged pixel; 3 is the least, and `Simple` terrain reads those per vertex.
 
 **The terrain's shadow in the fog.** With `HeightFog::shadow` set to a
 `FogShadowSize`, the sun shadow field is marched once a frame into a world-aligned

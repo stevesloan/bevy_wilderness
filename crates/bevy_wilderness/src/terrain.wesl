@@ -31,6 +31,10 @@ import bevy_pbr::light_probe::environment_map;
 // Shared with every other material that fogs itself.
 @if(WILDERNESS_SHADE)
 import bevy_wilderness::fog_functions::{HeightFog, apply_fog_layers, fog_layers, fog_sunlit_share};
+@if(WILDERNESS_VERTEX_FOG)
+import bevy_wilderness::fog_functions::{
+    fog_veil, height_fog_layers, height_fog_on, forward_glow, haze_light, PoolRay, pool_ray, pool_ray_depth, veil_of,
+};
 // The Simple path's own: it skips `main_pass_post_lighting_processing`.
 @if(TONEMAP_IN_SHADER) import bevy_core_pipeline::tonemapping::tone_mapping;
 
@@ -345,9 +349,34 @@ fn coarse_height_at(xz: vec2<f32>, cell: f32, fine: f32, lod: i32) -> f32 {
     return fine;
 }
 
+// The Simple path with its fog worked out here rather than per pixel
+// (`GridMaterial::fogs_by_vertex`): a ring's triangles are small enough from
+// where they're seen. Nothing here is `centroid`: on an Adreno under MSAA that
+// cost more than the whole fog.
+@if(WILDERNESS_VERTEX_FOG)
+struct TerrainVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_position: vec4<f32>,
+    @if(!WILDERNESS_POOLED_MIST)
+    @location(1) fog_transmittance: vec3<f32>,
+    @if(!WILDERNESS_POOLED_MIST)
+    @location(2) fog_light: vec3<f32>,
+    // A `PoolRay`'s `over` and `spacing`.
+    @if(WILDERNESS_POOLED_MIST)
+    @location(1) pool: vec4<f32>,
+    // Its `density`, then the haze's two layers.
+    @if(WILDERNESS_POOLED_MIST)
+    @location(2) depths: vec4<f32>,
+    // The haze's light, then the mist's glow toward the sun.
+    @if(WILDERNESS_POOLED_MIST)
+    @location(3) lights: vec4<f32>,
+}
+@if(!WILDERNESS_VERTEX_FOG)
+alias TerrainVertex = VertexOutput;
+
 @vertex
-fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> VertexOutput {
-    var out: VertexOutput;
+fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> TerrainVertex {
+    var out: TerrainVertex;
     let model = mesh_functions::get_world_from_local(vertex.instance_index);
     out.world_position = model * vec4<f32>(vertex.position, 1.0);
 
@@ -448,6 +477,26 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> VertexOutput {
     }
 
     out.position = position_world_to_clip(out.world_position.xyz);
+
+    @if(WILDERNESS_VERTEX_FOG) {
+        let here = fog_copy();
+        let layers = height_fog_layers(here, view.world_position, out.world_position.xyz);
+        @if(WILDERNESS_POOLED_MIST) {
+            let mist = pool_ray(here, mist_pool, vt_sampler, view.world_position, out.world_position.xyz);
+            let cos_sun = dot(normalize(out.world_position.xyz - view.world_position), here.sun_direction);
+            out.pool = vec4<f32>(mist.over, mist.spacing);
+            out.depths = vec4<f32>(mist.density, layers.yz);
+            out.lights = vec4<f32>(haze_light(here, cos_sun, 1.0), forward_glow(cos_sun, here.sun_forward));
+        }
+        @if(!WILDERNESS_POOLED_MIST)
+        out.fog_transmittance = vec3<f32>(1.0);
+        @if(!WILDERNESS_POOLED_MIST)
+        if height_fog_on(here) {
+            let veil = fog_veil(here, layers, view.world_position, out.world_position.xyz, view.exposure, 1.0);
+            out.fog_transmittance = veil.transmittance;
+            out.fog_light = veil.light;
+        }
+    }
 
     return out;
 }
@@ -1114,6 +1163,81 @@ fn ground_sun_visibility(uv: vec2<f32>, beyond: f32) -> f32 {
     return ground_sun_visibility_at(sun_shadow_field, vt_sampler, sun_shadow_copy(), inside, 2.0 * MIN_PENUMBRA);
 }
 
+// `TerrainShading::Simple`'s light off the ground at `world`, before exposure:
+// lit as the Low tier's level meshes are, by the baked light (or the ambient)
+// and a diffuse sun in the baked or field shadow, which the clipmap holds
+// already applied (`VT_LIT` in `vt_composite.wesl`), per texel of its level.
+@if(WILDERNESS_SIMPLE && !PREPASS_PIPELINE)
+fn simple_ground(vt: VtSample, world: vec3<f32>) -> vec3<f32> {
+    // Near the viewer, the leading material's detail over the clipmap: its
+    // colour around its own mean, so the clipmap keeps the ground's.
+    let fade = 1.0 - smoothstep(detail.near, detail.far, distance(view.world_position, world));
+    let dx = dpdx(world);
+    let dy = dpdy(world);
+    if fade <= 0.001 {
+        return vt.albedo.rgb;
+    }
+    let layer = leading_layer(world.xz, vt.id_level);
+    // The grain alone: the detail's normal map and ORM cost a standalone
+    // headset more than the relief they add at this tier.
+    let scale = 1.0 / detail.layer_tiling[layer.index];
+    // Down a face, projected from its side. The triangle's own slope costs
+    // nothing and only says where the smooth normal is worth a read: the
+    // projection would change at triangles' edges by it.
+    var axis = Leader(1u, 1.0);
+    let face = cross(dx, dy);
+    if abs(face.y) < SIDE_CHECK * length(face) {
+        axis = leading_axis(clipmap_normal(world.xz, vt.id_level));
+    }
+    let uv = onto_axis(world, axis.index) * scale;
+    let near = textureSampleGrad(
+        detail_albedo_array, detail_albedo_sampler,
+        uv, layer.index, onto_axis(dx, axis.index) * scale, onto_axis(dy, axis.index) * scale,
+    ).rgb;
+    let lod = f32(textureNumLevels(detail_albedo_array) - 1u);
+    let mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, uv, layer.index, lod).rgb;
+    let grain = min(near / max(mean, vec3<f32>(1e-4)), vec3<f32>(3.0));
+    return vt.albedo.rgb * mix(vec3<f32>(1.0), grain, detail.albedo_strength * fade * layer.strength * axis.strength);
+}
+
+@if(WILDERNESS_SIMPLE && !PREPASS_PIPELINE)
+fn simple_output(color: vec3<f32>) -> FragmentOutput {
+    var out: FragmentOutput;
+    out.color = vec4<f32>(color, 1.0);
+    // Without HDR every material tonemaps itself. Untonemapped, fog glowing
+    // toward a low sun clips to raw colour beside a sky that doesn't, and the
+    // ground at the horizon outshines it.
+    @if(TONEMAP_IN_SHADER) {
+        out.color = tone_mapping(out.color, view.color_grading);
+    }
+    return out;
+}
+
+@if(WILDERNESS_SIMPLE && WILDERNESS_VERTEX_FOG)
+@fragment
+fn fragment(in: TerrainVertex) -> FragmentOutput {
+    let world = in.world_position.xyz;
+    let vt = vt_sample(world.xz, vt_footprint(world.xz));
+    let lit = simple_ground(vt, world) * view.exposure;
+    @if(WILDERNESS_POOLED_MIST) {
+        // At a triangle's edge a pixel can lie outside it, and what runs to 0
+        // there run past.
+        let depths = max(in.depths, vec4<f32>(0.0));
+        let mist = pool_ray_depth(PoolRay(in.pool.xyz, depths.xy, max(in.pool.w, 0.0)), fog.falloff);
+        let veil = veil_of(
+            mist * fog.extinction,
+            depths.z * fog.molecule_extinction + vec3<f32>(depths.w),
+            fog.color + fog.sun_color * in.lights.w,
+            in.lights.rgb,
+            view.exposure,
+        );
+        return simple_output(lit * veil.transmittance + veil.light);
+    }
+    @if(!WILDERNESS_POOLED_MIST)
+    return simple_output(lit * in.fog_transmittance + in.fog_light);
+}
+
+@if(!WILDERNESS_VERTEX_FOG)
 @fragment
 fn fragment(
     in: VertexOutput,
@@ -1186,58 +1310,15 @@ fn fragment(
         sun_vis = ground_sun_visibility(uv, vt.albedo.a);
     }
 
-    // `TerrainShading::Simple`: lit as the Low tier's level meshes are, by the
-    // baked light (or the ambient) and a diffuse sun in the baked or field
-    // shadow, which the clipmap holds already applied (`VT_LIT` in
-    // `vt_composite.wesl`), per texel of its level.
     @if(WILDERNESS_SIMPLE && !PREPASS_PIPELINE) {
-        // Near the viewer, the leading material's detail over the clipmap: its
-        // colour around its own mean, so the clipmap keeps the ground's.
-        let simple_dist = distance(view.world_position, in.world_position.xyz);
-        let simple_fade = 1.0 - smoothstep(detail.near, detail.far, simple_dist);
-        let simple_dx = dpdx(in.world_position.xyz);
-        let simple_dy = dpdy(in.world_position.xyz);
-        var simple_lit = vt.albedo.rgb;
-        if simple_fade > 0.001 {
-            let simple_layer = leading_layer(in.world_position.xz, vt.id_level);
-            let simple_id = simple_layer.index;
-            // The grain alone: the detail's normal map and ORM cost a standalone
-            // headset more than the relief they add at this tier.
-            let simple_scale = 1.0 / detail.layer_tiling[simple_id];
-            // Down a face, projected from its side. The triangle's own slope
-            // costs nothing and only says where the smooth normal is worth a
-            // read: the projection would change at triangles' edges by it.
-            var simple_axis = Leader(1u, 1.0);
-            let simple_face = cross(simple_dx, simple_dy);
-            if abs(simple_face.y) < SIDE_CHECK * length(simple_face) {
-                simple_axis = leading_axis(clipmap_normal(in.world_position.xz, vt.id_level));
-            }
-            let simple_uv = onto_axis(in.world_position.xyz, simple_axis.index) * simple_scale;
-            let simple_detail = textureSampleGrad(
-                detail_albedo_array, detail_albedo_sampler,
-                simple_uv, simple_id, onto_axis(simple_dx, simple_axis.index) * simple_scale, onto_axis(simple_dy, simple_axis.index) * simple_scale,
-            ).rgb;
-            let simple_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
-            let simple_mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, simple_uv, simple_id, simple_lod).rgb;
-            let simple_grain = min(simple_detail / max(simple_mean, vec3<f32>(1e-4)), vec3<f32>(3.0));
-            simple_lit *= mix(vec3<f32>(1.0), simple_grain, detail.albedo_strength * simple_fade * simple_layer.strength * simple_axis.strength);
-        }
-        var simple_color = simple_lit * view.exposure;
+        var simple_color = simple_ground(vt, in.world_position.xyz) * view.exposure;
         if fog.density + fog.molecule_density + fog.aerosol_density > 0.0 {
             let simple_fog = fog_copy();
             let simple_layers = fog_layers(simple_fog, mist_pool, vt_sampler, view.world_position, in.world_position.xyz);
             let simple_sunlit = fog_sunlit_share(simple_fog, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, simple_layers);
             simple_color = apply_fog_layers(simple_fog, simple_layers, simple_color, view.world_position, in.world_position.xyz, view.exposure, simple_sunlit);
         }
-        var simple_out: FragmentOutput;
-        simple_out.color = vec4<f32>(simple_color, 1.0);
-        // Without HDR every material tonemaps itself. Untonemapped, fog
-        // glowing toward a low sun clips to raw colour beside a sky that
-        // doesn't, and the ground at the horizon outshines it.
-        @if(TONEMAP_IN_SHADER) {
-            simple_out.color = tone_mapping(simple_out.color, view.color_grading);
-        }
-        return simple_out;
+        return simple_output(simple_color);
     }
 
     let cam_dist = distance(view.world_position, in.world_position.xyz);

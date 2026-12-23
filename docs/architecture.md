@@ -482,8 +482,15 @@ warns unless a re-bake is queued.
 
 **Height fog.** One analytic exponential height-fog function
 (`fog_functions.wesl`), per pixel in the terrain's shader with no pass of its
-own, so flatscreen and VR match and MSAA stays free. Your own materials use it
-through `InlineFog`. Set `HeightFog.max_distance` = camera `far`.
+own, so flatscreen and VR match and MSAA stays free. On the Simple path the vertex
+shader works it out (`WILDERNESS_VERTEX_FOG`) and the pixel only applies it, which
+a ring's triangles are small enough for. Not with a fog shadow volume. A pooled
+mist turns sharply where the ground rises through its surface, and its depth
+carried across a triangle comes out in spikes; the vertex shader hands over the
+sight line's heights over the pool instead (`PoolRay`, three points, so not with
+`pool_steps` over 3) and the pixel works out the depth. The varyings must not be
+`centroid`: under MSAA on a Quest 3 that cost about 2 ms, more than the fog. Your
+own materials use the fog through `InlineFog`. Set `HeightFog.max_distance` = camera `far`.
 
 **Pooled mist.** With `HeightFog::pool`, `mist_pool.rs` smooths the clipmap's
 heightmap on the CPU into a 256² map (Rg16Float: the surface's height, the

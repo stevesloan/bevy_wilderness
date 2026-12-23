@@ -112,6 +112,29 @@ fn pool_at(fog: HeightFog, pool: texture_2d<f32>, pool_sampler: sampler, world_x
     return textureSampleLevel(pool, pool_sampler, uv, 0.0).rg;
 }
 
+// Where along `dist` metres from `origin` toward `dir` a ray is over the pool's
+// map: from x to y, empty when y isn't past x.
+fn pool_stretch(fog: HeightFog, origin: vec3<f32>, dir: vec3<f32>, dist: f32) -> vec2<f32> {
+    let extent = 0.5 / fog.pool_inv_size;
+    var t_in = 0.0;
+    var t_out = dist;
+    let across = vec2<f32>(dir.x, dir.z);
+    let start = vec2<f32>(origin.x, origin.z);
+    for (var axis = 0; axis < 2; axis++) {
+        if abs(across[axis]) < 1e-6 {
+            if abs(start[axis]) > extent[axis] {
+                return vec2<f32>(0.0);
+            }
+        } else {
+            let a = (-extent[axis] - start[axis]) / across[axis];
+            let b = (extent[axis] - start[axis]) / across[axis];
+            t_in = max(t_in, min(a, b));
+            t_out = min(t_out, max(a, b));
+        }
+    }
+    return vec2<f32>(t_in, t_out);
+}
+
 // A pooled mist's optical depth along `dist` metres from `origin` toward
 // `dir`, the pool read at `steps` points: the two ends of the stretch over the
 // map and evenly between, the surface taken as straight from each to the next;
@@ -128,24 +151,9 @@ fn pooled_mist(
     dist: f32,
     steps: u32,
 ) -> f32 {
-    // The stretch of the ray over the map.
-    let extent = 0.5 / fog.pool_inv_size;
-    var t_in = 0.0;
-    var t_out = dist;
-    let across = vec2<f32>(dir.x, dir.z);
-    let start = vec2<f32>(origin.x, origin.z);
-    for (var axis = 0; axis < 2; axis++) {
-        if abs(across[axis]) < 1e-6 {
-            if abs(start[axis]) > extent[axis] {
-                return 0.0;
-            }
-        } else {
-            let a = (-extent[axis] - start[axis]) / across[axis];
-            let b = (extent[axis] - start[axis]) / across[axis];
-            t_in = max(t_in, min(a, b));
-            t_out = min(t_out, max(a, b));
-        }
-    }
+    let stretch = pool_stretch(fog, origin, dir, dist);
+    let t_in = stretch.x;
+    let t_out = stretch.y;
     if t_out <= t_in {
         return 0.0;
     }
@@ -168,6 +176,67 @@ fn pooled_mist(
         over_before = over;
     }
     return depth;
+}
+
+// A ray through pooled mist, read at three points as `pooled_mist` does: its
+// height over the pool's surface at each, the mist's density over each half, and
+// a half's length. Every one is close to straight across a triangle, where the
+// depth they give turns sharply at the surface: worked out at the corners, and
+// `pool_ray_depth` per pixel, the mist keeps its edge.
+struct PoolRay {
+    over: vec3<f32>,
+    density: vec2<f32>,
+    spacing: f32,
+}
+
+fn pool_ray(
+    fog: HeightFog,
+    pool: texture_2d<f32>,
+    pool_sampler: sampler,
+    cam_pos: vec3<f32>,
+    world_pos: vec3<f32>,
+) -> PoolRay {
+    let ray = world_pos - cam_pos;
+    let d = length(ray);
+    let dir = ray / max(d, 1e-4);
+    let skipped = min(fog.start, d);
+    let origin = cam_pos + dir * skipped;
+    let stretch = pool_stretch(fog, origin, dir, min(d - skipped, fog.max_distance));
+    let spacing = (stretch.y - stretch.x) * 0.5;
+    if spacing <= 0.0 {
+        return PoolRay(vec3<f32>(0.0), vec2<f32>(0.0), 0.0);
+    }
+    let first = origin + dir * stretch.x;
+    let middle = first + dir * spacing;
+    let last = middle + dir * spacing;
+    let a = pool_at(fog, pool, pool_sampler, first.xz);
+    let b = pool_at(fog, pool, pool_sampler, middle.xz);
+    let c = pool_at(fog, pool, pool_sampler, last.xz);
+    return PoolRay(
+        vec3<f32>(first.y - a.x, middle.y - b.x, last.y - c.x),
+        fog.density * 0.5 * vec2<f32>(a.y + b.y, b.y + c.y),
+        spacing,
+    );
+}
+
+// The optical depth of a `PoolRay`'s mist.
+fn pool_ray_depth(ray: PoolRay, falloff: f32) -> f32 {
+    let whole = pool_whole(ray.over, falloff);
+    let climb = ray.over.yz - ray.over.xy;
+    let middle = 0.5 * (ray.over.yz + ray.over.xy);
+    // Level with the surface the two integrals cancel: the density there does.
+    let share = select(
+        (whole.yz - whole.xy) / climb,
+        exp(-falloff * max(middle, vec2<f32>(0.0))),
+        abs(climb) < vec2<f32>(0.5),
+    );
+    return dot(ray.density, share) * ray.spacing;
+}
+
+// The integral of a pool's density over height, from its surface to `over`: 1 a
+// metre under it, thinning by `falloff` above.
+fn pool_whole(over: vec3<f32>, falloff: f32) -> vec3<f32> {
+    return min(over, vec3<f32>(0.0)) + (1.0 - exp(-falloff * max(over, vec3<f32>(0.0)))) / falloff;
 }
 
 // `height_fog_layers` with the mist's pool to read: every layer, pooled or not.
@@ -385,17 +454,49 @@ fn apply_fog_layers(
     exposure: f32,
     sunlit: f32,
 ) -> vec3<f32> {
+    let veil = fog_veil(fog, layers, cam_pos, world_pos, exposure, sunlit);
+    return color * veil.transmittance + veil.light;
+}
+
+// What the fog along a ray does to whatever is behind it.
+struct FogVeil {
+    // The share that gets through, per channel.
+    transmittance: vec3<f32>,
+    // The light the fog adds, exposed.
+    light: vec3<f32>,
+}
+
+// `apply_fog_layers` before it has a colour to fog: smooth enough to work out at
+// a small triangle's corners, unless the mist is pooled. That turns sharply
+// where the ground rises through its surface.
+fn fog_veil(
+    fog: HeightFog,
+    layers: vec3<f32>,
+    cam_pos: vec3<f32>,
+    world_pos: vec3<f32>,
+    exposure: f32,
+    sunlit: f32,
+) -> FogVeil {
+    let cos_sun = dot(normalize(world_pos - cam_pos), fog.sun_direction);
+    return veil_of(
+        layers.x * fog.extinction,
+        layers.y * fog.molecule_extinction + vec3<f32>(layers.z),
+        mist_light(fog, cos_sun, sunlit),
+        haze_light(fog, cos_sun, sunlit),
+        exposure,
+    );
+}
+
+// The veil of a mist and a haze of these optical depths, each scattering its own
+// light toward the eye.
+fn veil_of(mist: vec3<f32>, haze: vec3<f32>, mist_light: vec3<f32>, haze_light: vec3<f32>, exposure: f32) -> FogVeil {
     // Beer-Lambert per channel: what's behind the fog fades, and what the fog
     // scatters toward the eye takes its place in the same measure.
-    let mist = layers.x * fog.extinction;
-    let haze = layers.y * fog.molecule_extinction + vec3<f32>(layers.z);
     let depth = mist + haze;
     let transmittance = exp(-depth);
-    let cos_sun = dot(normalize(world_pos - cam_pos), fog.sun_direction);
     // Each layer lends the ray its light in proportion to the depth it adds.
-    let scattered = (mist * mist_light(fog, cos_sun, sunlit) + haze * haze_light(fog, cos_sun, sunlit))
-        / max(depth, vec3<f32>(1e-30));
-    return color * transmittance + scattered * exposure * (1.0 - transmittance);
+    let scattered = (mist * mist_light + haze * haze_light) / max(depth, vec3<f32>(1e-30));
+    return FogVeil(transmittance, scattered * exposure * (1.0 - transmittance));
 }
 
 // `apply_height_fog` with `sunlit` of the fog reached by the sun

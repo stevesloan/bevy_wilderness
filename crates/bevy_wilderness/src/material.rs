@@ -13,7 +13,8 @@ use crate::holes::HoleBuffer;
 /// compiles only the paths in use: on a tiled mobile GPU a fragment shader's
 /// size costs every pixel, even ones that branch around the unused code.
 /// `holes` drops the vertex shape loop; `editor`, the stamp preview and paint
-/// overlay; `clay`, the clay display mode.
+/// overlay; `clay`, the clay display mode. `vertex_fog` moves the fog out of the
+/// fragment shader, and `pooled_mist` says which kind it hands over.
 #[repr(C)]
 #[derive(Eq, PartialEq, Hash, Copy, Clone)]
 pub(crate) struct GridMaterialKey {
@@ -23,6 +24,8 @@ pub(crate) struct GridMaterialKey {
     flat: bool,
     editor: bool,
     clay: bool,
+    vertex_fog: bool,
+    pooled_mist: bool,
 }
 
 impl From<&GridMaterial> for GridMaterialKey {
@@ -37,6 +40,8 @@ impl From<&GridMaterial> for GridMaterialKey {
             #[cfg(not(feature = "editing"))]
             editor: false,
             clay: material.flags & (1 << 4) != 0,
+            vertex_fog: material.fogs_by_vertex(),
+            pooled_mist: material.fog.is_pooled(),
         }
     }
 }
@@ -266,6 +271,20 @@ pub(crate) struct GridMaterial {
 }
 
 impl GridMaterial {
+    /// Whether the fog is worked out per vertex: on the Simple path, where the
+    /// fog changes smoothly across a triangle. A shadow volume's shafts are finer
+    /// than the far triangles, and a pooled mist's sight line is carried across
+    /// one as three points (`PoolRay` in `fog_functions.wesl`).
+    fn fogs_by_vertex(&self) -> bool {
+        let wireframe_or_clay = self.flags & (1 | 1 << 4) != 0;
+        let flat = self.dev.debug_view == 3;
+        self.simple_shading
+            && !wireframe_or_clay
+            && !flat
+            && !self.fog.is_shadowed()
+            && self.fog.pool_steps().is_none_or(|steps| steps <= 3)
+    }
+
     /// `flags` bit1: `heightmap` is a point-sampled mip chain and every ring
     /// vertex lands on a texel of its level. Kept by `sync_height_source`.
     pub(crate) const FLAG_HEIGHT_MIPS: u32 = 1 << 1;
@@ -374,6 +393,18 @@ impl MaterialExtension for GridMaterial {
                     if on {
                         fragment.shader_defs.push(def.into());
                     }
+                }
+            }
+        }
+        // Changes what the vertex shader hands the fragment shader, so both
+        // take it. A prepass has its own.
+        let defs = &descriptor.vertex.shader_defs;
+        if key.bind_group_data.vertex_fog && !has_def(defs, "PREPASS_PIPELINE") {
+            let fragment = descriptor.fragment.as_mut().map(|fragment| &mut fragment.shader_defs);
+            for defs in [Some(&mut descriptor.vertex.shader_defs), fragment].into_iter().flatten() {
+                defs.push("WILDERNESS_VERTEX_FOG".into());
+                if key.bind_group_data.pooled_mist {
+                    defs.push("WILDERNESS_POOLED_MIST".into());
                 }
             }
         }
