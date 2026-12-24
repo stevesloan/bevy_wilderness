@@ -422,7 +422,8 @@ There are **no realtime shadow passes in normal rendering** — terrain is
      and ORM, biplanar on steep ground. Simple projects along the one axis the
      ground faces most, which costs a read of the clipmap's normal on steep
      ground, and multiplies in the unit-mean colour instead: with no normal map,
-     hue is what tells moss from soil as bright.
+     hue is what tells moss from soil as bright. It adds the micro tiling as
+     brightness, without the relief.
 4. **Lighting** — `terrain_apply_lighting`, a trimmed fork of Bevy's
    `apply_pbr_lighting` (base layer only):
    - directional lights × CSM shadow (if any) × **field sun visibility**, with grazing

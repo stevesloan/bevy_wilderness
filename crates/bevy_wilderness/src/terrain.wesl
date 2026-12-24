@@ -1163,6 +1163,11 @@ fn ground_sun_visibility(uv: vec2<f32>, beyond: f32) -> f32 {
     return ground_sun_visibility_at(sun_shadow_field, vt_sampler, sun_shadow_copy(), inside, 2.0 * MIN_PENUMBRA);
 }
 
+// How far over its material's mean Simple's detail may brighten the ground. A
+// pale stone in dark soil is many times the mean, and a tighter limit cuts it to
+// one flat colour.
+const SIMPLE_MAX_GAIN: f32 = 12.0;
+
 // `TerrainShading::Simple`'s light off the ground at `world`, before exposure:
 // lit as the Low tier's level meshes are, by the baked light (or the ambient)
 // and a diffuse sun in the baked or field shadow, which the clipmap holds
@@ -1189,14 +1194,28 @@ fn simple_ground(vt: VtSample, world: vec3<f32>) -> vec3<f32> {
     if abs(face.y) < SIDE_CHECK * length(face) {
         axis = leading_axis(clipmap_normal(world.xz, vt.id_level));
     }
-    let uv = onto_axis(world, axis.index) * scale;
+    let at = onto_axis(world, axis.index);
+    let at_dx = onto_axis(dx, axis.index);
+    let at_dy = onto_axis(dy, axis.index);
     let near = textureSampleGrad(
-        detail_albedo_array, detail_albedo_sampler,
-        uv, layer.index, onto_axis(dx, axis.index) * scale, onto_axis(dy, axis.index) * scale,
+        detail_albedo_array, detail_albedo_sampler, at * scale, layer.index, at_dx * scale, at_dy * scale,
     ).rgb;
     let lod = f32(textureNumLevels(detail_albedo_array) - 1u);
-    let mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, uv, layer.index, lod).rgb;
-    let grain = min(near / max(mean, vec3<f32>(1e-4)), vec3<f32>(3.0));
+    let mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, at * scale, layer.index, lod).rgb;
+    var grain = min(near / max(mean, vec3<f32>(1e-4)), vec3<f32>(SIMPLE_MAX_GAIN));
+    // The micro tiling's brightness alone: its hue is the near tiling's again.
+    let micro_fade = (1.0 - smoothstep(detail.micro_near, detail.micro_far, distance(view.world_position, world)))
+        * detail.micro_strength;
+    let micro_tiling = detail.layer_micro[layer.index];
+    if micro_tiling > 0.0 && micro_fade > 0.001 {
+        let micro_scale = 1.0 / micro_tiling;
+        let micro = textureSampleGrad(
+            detail_albedo_array, detail_albedo_sampler,
+            at * micro_scale, layer.index, at_dx * micro_scale, at_dy * micro_scale,
+        ).rgb;
+        let gain = clamp(dot(micro, LUMA) / max(dot(mean, LUMA), 1e-4), 1.0 / GRAIN_MAX_GAIN, GRAIN_MAX_GAIN);
+        grain *= mix(1.0, gain, micro_fade);
+    }
     return vt.albedo.rgb * mix(vec3<f32>(1.0), grain, detail.albedo_strength * fade * layer.strength * axis.strength);
 }
 
