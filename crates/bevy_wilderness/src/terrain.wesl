@@ -1357,54 +1357,92 @@ fn relief_at(layer: u32, depth: f32, p: vec3<f32>, n: vec3<f32>, ray: vec3<f32>,
 // --- Sparkle ---
 // Snow's grains are flat crystals: each mirrors the sun to one place, so a few
 // of the many in view flash, and others as the eye moves. The ground is laid out
-// in cells about a pixel across, each with one crystal at a random tilt. Two
-// sizes of cell a factor of two apart are faded between, so that walking up to
-// the snow doesn't change them all at once.
+// in cells about a pixel across. A cell holds far more crystals than can be
+// tried one by one, so whether one flashes, and where in the cell it lies, is
+// drawn from a hash of the cell and of the direction that mirrors the sun at the
+// eye. Two sizes of cell a factor of two apart are faded between, so that walking
+// up to the snow doesn't change them all at once.
 
 // Smallest cell, metres.
 const GRAIN_SIZE: f32 = 0.003;
-// How far crystals lying in the surface tilt off its normal, as a slope, and how
-// near the mirror angle one has to be to flash, as a cosine: about 3 degrees. The
-// rest stand at any angle and flash over a wider one, or there'd be next to no
-// sparkle looking away from the sun.
+// How far that direction turns from one crystal's flash to the next's, in
+// stereographic units, about half a radian each. The sun is half a degree across
+// and small crystals blur it as much again, so most flashes 2 m off are gone when
+// the eye has moved 4 cm, and the two eyes see different ones.
+const GRAIN_TURN: f32 = 0.007;
+// How far crystals lying in the surface tilt off its normal, as a slope, and the
+// share of cells with one flashing: of those, over their spread (GGX), and of the
+// ones standing at any angle, or there'd be next to no sparkle looking away from
+// the sun.
 const GRAIN_TILT: f32 = 0.35;
-const GRAIN_FLASH: f32 = 0.9986;
-const GRAINS_STANDING: f32 = 0.35;
-const STANDING_FLASH: f32 = 0.9945;
+const GRAINS_LYING: f32 = 0.008;
+const GRAINS_STANDING: f32 = 0.0028;
+// The sun a slope gets, over what level ground does, below which none flash.
+const SPARKLE_MIN_SUN: f32 = 0.35;
 // Metres over which the sparkle fades out: past it, many crystals share a cell
 // and their light is the snow's own.
-const SPARKLE_START: f32 = 15.0;
-const SPARKLE_END: f32 = 70.0;
+const SPARKLE_START: f32 = 2.0;
+const SPARKLE_END: f32 = 10.0;
 // A flash's light, as shares of the sun's illuminance.
-const SPARKLE_LIGHT: f32 = 1.6;
+const SPARKLE_LIGHT: f32 = 2.0;
+// Glints: the flashes of the largest crystals, which lie in the surface and so
+// come where the snow best mirrors the sun. How many there are to each flash, and
+// their light. Snow is near white already, so what tells them apart is their size.
+const GLINT_SHARE: f32 = 0.1;
+const GLINT_LIGHT: f32 = 5.0;
+// Radius of a flash's dot and of a glint's, pixels.
+const FLASH_DOT: f32 = 0.7;
+const GLINT_DOT: f32 = 1.5;
 
-fn grain_flash(xz: vec2<f32>, size: f32, n: vec3<f32>, half_way: vec3<f32>, pixel: f32) -> f32 {
+// `lit` is the share of cells with a crystal flashing, `mirror` the direction
+// that mirrors the sun at the eye, in `GRAIN_TURN`s, `spot` the radius of a
+// flash's dot, metres.
+fn grain_flash(xz: vec2<f32>, size: f32, lit: f32, mirror: vec2<f32>, spot: f32) -> f32 {
     let at = xz / size;
     let corner = floor(at);
-    let where_in = hex_hash(corner);
-    let tilt = hex_hash(corner + vec2<f32>(4099.0, 1031.0));
-    let angle = 6.2831853 * tilt.x;
-    let standing = tilt.y < GRAINS_STANDING;
-    // Even over the hemisphere, or bunched about the normal.
-    let up = max(tilt.y / GRAINS_STANDING, 0.01);
-    let lie = (tilt.y - GRAINS_STANDING) / (1.0 - GRAINS_STANDING);
-    let slope = select(GRAIN_TILT * sqrt(max(lie, 0.0) / (1.001 - lie)), sqrt(1.0 - up * up) / up, standing);
-    let facet = normalize(n + vec3<f32>(cos(angle), 0.0, sin(angle)) * slope);
-    let flash = smoothstep(select(GRAIN_FLASH, STANDING_FLASH, standing), 1.0, dot(facet, half_way));
-    // A dot of about a pixel, kept inside its cell.
-    let radius = clamp(0.7 * pixel / size, 0.15, 0.45);
+    // Each cell changes crystal at its own moment.
+    let turn = mirror + hex_hash(corner);
+    let facing = floor(turn);
+    let crystal = hex_hash(corner + 7919.0 * facing + vec2<f32>(4099.0, 1031.0));
+    if crystal.x >= lit {
+        return 0.0;
+    }
+    let flash = 1.0 - smoothstep(0.15, 0.5, distance(turn - facing, vec2<f32>(0.5)));
+    // The dot is kept inside its cell. The fraction makes an even spread of the
+    // few values that pass the test above.
+    let radius = clamp(spot / size, 0.15, 0.45);
+    let where_in = vec2<f32>(fract(crystal.x * 977.0), crystal.y);
     let centre = mix(vec2<f32>(radius), vec2<f32>(1.0 - radius), where_in);
     return flash * (1.0 - smoothstep(0.4 * radius, radius, distance(at - corner, centre)));
 }
 
-// The sun's light flashed to the eye, over its illuminance.
-fn sparkle(p: vec3<f32>, n: vec3<f32>, to_eye: vec3<f32>, to_sun: vec3<f32>, footprint: f32) -> f32 {
+// The sun's light flashed to the eye, over its illuminance, by snow of shading
+// normal `n` on a slope of normal `ground`.
+fn sparkle(p: vec3<f32>, n: vec3<f32>, ground: vec3<f32>, to_eye: vec3<f32>, to_sun: vec3<f32>, footprint: f32) -> f32 {
     let half_way = normalize(to_eye + to_sun);
+    let facing = max(dot(n, half_way), 0.0);
+    let tilt = GRAIN_TILT * GRAIN_TILT;
+    let spread = (tilt - 1.0) * facing * facing + 1.0;
+    let sunlit = smoothstep(SPARKLE_MIN_SUN, 1.0, dot(ground, to_sun) / max(to_sun.y, 0.05));
+    let lying = sunlit * GRAINS_LYING * facing * tilt / (3.1415927 * spread * spread);
+    let lit = lying + sunlit * GRAINS_STANDING;
+    let mirror = half_way.xz / ((1.0 + max(half_way.y, 0.0)) * GRAIN_TURN);
     let level = max(log2(1.6 * footprint / GRAIN_SIZE), 0.0);
     let size = GRAIN_SIZE * exp2(floor(level));
-    let fine = grain_flash(p.xz, size, n, half_way, footprint);
-    let coarse = grain_flash(p.xz, 2.0 * size, n, half_way, footprint);
-    return SPARKLE_LIGHT * mix(fine, coarse, fract(level));
+    let spot = FLASH_DOT * footprint;
+    let fine = grain_flash(p.xz, size, lit, mirror, spot);
+    let coarse = grain_flash(p.xz, 2.0 * size, lit, mirror, spot);
+    // Glints' cells are four times as wide, to hold their dots, and so hold
+    // sixteen times the crystals.
+    let glints = 16.0 * GLINT_SHARE * lying;
+    let glint_spot = GLINT_DOT * footprint;
+    let glint_fine = grain_flash(p.xz, 4.0 * size, glints, mirror, glint_spot);
+    let glint_coarse = grain_flash(p.xz, 8.0 * size, glints, mirror, glint_spot);
+    return mix(
+        SPARKLE_LIGHT * fine + GLINT_LIGHT * glint_fine,
+        SPARKLE_LIGHT * coarse + GLINT_LIGHT * glint_coarse,
+        fract(level),
+    );
 }
 
 // The ground's sun shadow, from the field that shadows meshes, tested at the
@@ -1859,7 +1897,8 @@ fn fragment(
         let sparkle_fade = 1.0 - smoothstep(SPARKLE_START, SPARKLE_END, cam_dist);
         if grains * sparkle_fade > 0.001 && sun_vis > 0.001 && lights.n_directional_lights > 0u {
             flash = grains * sparkle_fade * sparkle(
-                in.world_position.xyz, world_normal, to_eye, lights.directional_lights[0].direction_to_light, footprint,
+                in.world_position.xyz, world_normal, geo, to_eye, lights.directional_lights[0].direction_to_light,
+                footprint,
             );
         }
         out.color = terrain_apply_lighting(pbr_input, sun_vis, baked, flash);

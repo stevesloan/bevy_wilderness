@@ -432,7 +432,8 @@ There are **no realtime shadow passes in normal rendering** — terrain is
      A layer with `relief` is read where the pixel's ray lands in its height, which
      spans that many metres about the surface, and shaded by its own height
      toward the sun (`relief_at`), within 90 m; one with `sparkle` gets the flash
-     of single crystals that mirror the sun at the eye, within 70 m.
+     of single crystals that mirror the sun at the eye, within 10 m, and none on
+     slopes that lean well away from the sun.
    - **Single-layer detail (standalone): grain over the clipmap.** Reads the
      layers' weights with one filtered fetch, and multiplies the leading
      material's **unit-mean** brightness (`da / da_mean`) into the clipmap's
