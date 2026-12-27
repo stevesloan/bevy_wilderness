@@ -175,7 +175,9 @@ pub(crate) fn apply_terrain_fog(
         return;
     }
     inline_fog.0 = params.clone();
+    let edge = fog.0.edge_light();
     for (_, material) in materials.iter_mut() {
         material.extension.fog = params.clone();
+        material.extension.dev.edge = edge;
     }
 }

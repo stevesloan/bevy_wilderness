@@ -85,6 +85,13 @@ pub struct TerrainLayer {
     pub normal_strength: f32,
     /// Multiplier on the layer's ORM roughness channel.
     pub roughness: f32,
+    /// Metres its height map cuts into the ground close to the viewer, as
+    /// parallax with its own sun shadow; 0 leaves it flat. Per-pixel, so only
+    /// under [`TerrainShading::Full`](crate::TerrainShading::Full).
+    pub relief: f32,
+    /// How strongly its grains glint in the sun, as snow's do: 1 is bright, dry
+    /// snow, 0 none. Only under `Full`, as `relief`.
+    pub sparkle: f32,
     /// Slope-angle band this layer occupies (none = any slope).
     pub slope: Option<SlopeRule>,
     /// World-height band this layer occupies (none = any height).
@@ -294,6 +301,13 @@ impl ClipmapGrid {
     }
 }
 
+impl Clipmap {
+    /// Metres from the target to where the outermost ring ends.
+    pub fn reach(&self) -> f32 {
+        self.half_width as f32 * self.base_scale * 2f32.powi(self.levels.saturating_sub(1) as i32)
+    }
+}
+
 /// Most layers a [`TerrainSurround`] can have.
 pub const MAX_SURROUND_LAYERS: usize = 4;
 
@@ -302,10 +316,9 @@ pub const MAX_SURROUND_LAYERS: usize = 4;
 /// far rings and the texture clipmap's coarse levels read them where the
 /// heightmap stops. The terrain must not be [`looping`](Clipmap::looping).
 ///
-/// The heightmap and the surround meet at the heightmap's edge: across
-/// [`blend`](Self::blend) inside it the surface eases from the heightmap's
-/// heights to the surround's, so a collider built from the heightmap alone
-/// disagrees with the drawn ground in that band. Keep play out of it.
+/// The heightmap and the surround meet at the heightmap's edge: beside it the
+/// surround is shifted to the heightmap's heights, easing back to its own over
+/// [`blend`](Self::blend).
 ///
 /// The surround's images are read once, when they have all loaded, into
 /// arrays; the images themselves are then dropped from `Assets<Image>`. Load
@@ -322,8 +335,8 @@ pub struct TerrainSurround {
     pub min: f32,
     pub max: f32,
     /// Width of the band at the heightmap's edge that eases to the surround,
-    /// metres: outside the edge for heights, which keep the heightmap's all
-    /// the way to it, and inside it for masks and the sun.
+    /// metres: outside the edge for heights, shifted there to meet the
+    /// heightmap's, and inside it for masks and the sun.
     pub blend: f32,
 }
 
@@ -430,13 +443,107 @@ fn surround_array(
     Some(Ok(array_image(size.x, size.y, handles.len() as u32, format, data)))
 }
 
-/// The clipmap's own heightmap, for fading the surround to it.
-struct TileHeights<'a> {
-    texels: &'a [u8],
-    size: UVec2,
-    texel: f32,
-    min: f32,
-    max: f32,
+/// A clipmap's own heightmap, for joining a surround to it: R16 texels centred
+/// on the origin.
+pub struct TileHeights<'a> {
+    pub texels: &'a [u8],
+    pub size: UVec2,
+    /// Metres per texel.
+    pub texel: f32,
+    /// The heights black and white stand for, metres.
+    pub min: f32,
+    pub max: f32,
+}
+
+impl TileHeights<'_> {
+    fn at(&self, xz: Vec2) -> f32 {
+        let encoded = bilinear_r16(
+            self.texels,
+            self.size,
+            xz / self.texel + 0.5 * self.size.as_vec2(),
+        );
+        self.min + encoded * (self.max - self.min)
+    }
+}
+
+/// How far a surround layer lies from the heightmap's heights at its edge, and
+/// so how far to shift the layer beside it. Held straight out from the edge,
+/// every bump on it would run on as a ridge; averaged along the edge over as far
+/// as a point is from it, only the broad difference carries.
+struct EdgeOffset {
+    low: Vec2,
+    high: Vec2,
+    step: f32,
+    /// The difference summed along the edge, metres², from its low corner
+    /// round through +X, +Z and back.
+    sums: Vec<f32>,
+}
+
+impl EdgeOffset {
+    fn new(low: Vec2, high: Vec2, spacing: f32, difference: impl Fn(Vec2) -> f32) -> Self {
+        let round = 2.0 * (high - low).element_sum();
+        let count = (round / spacing).ceil().max(4.0) as usize;
+        let step = round / count as f32;
+        let mut sums = vec![0.0; count + 1];
+        for i in 0..count {
+            sums[i + 1] =
+                sums[i] + difference(Self::point(low, high, (i as f32 + 0.5) * step)) * step;
+        }
+        Self {
+            low,
+            high,
+            step,
+            sums,
+        }
+    }
+
+    /// The point `along` metres round the edge.
+    fn point(low: Vec2, high: Vec2, along: f32) -> Vec2 {
+        let side = high - low;
+        if along < side.x {
+            Vec2::new(low.x + along, low.y)
+        } else if along < side.x + side.y {
+            Vec2::new(high.x, low.y + along - side.x)
+        } else if along < 2.0 * side.x + side.y {
+            Vec2::new(high.x - (along - side.x - side.y), high.y)
+        } else {
+            Vec2::new(low.x, high.y - (along - 2.0 * side.x - side.y))
+        }
+    }
+
+    /// How far round the edge its nearest point to `xz`, outside it, lies.
+    fn along(&self, xz: Vec2) -> f32 {
+        let side = self.high - self.low;
+        let on = xz.clamp(self.low, self.high) - self.low;
+        if xz.y < self.low.y {
+            on.x
+        } else if xz.x > self.high.x {
+            side.x + on.y
+        } else if xz.y > self.high.y {
+            2.0 * side.x + side.y - on.x
+        } else {
+            2.0 * (side.x + side.y) - on.y
+        }
+    }
+
+    fn sum_to(&self, along: f32) -> f32 {
+        let count = self.sums.len() - 1;
+        let at = along / self.step;
+        let whole = at.floor();
+        let (rounds, i) = (
+            (whole as i64).div_euclid(count as i64),
+            (whole as i64).rem_euclid(count as i64) as usize,
+        );
+        let part = self.sums[i] + (self.sums[i + 1] - self.sums[i]) * (at - whole);
+        rounds as f32 * self.sums[count] + part
+    }
+
+    /// The offset beside the edge at `xz`, `distance` metres outside it.
+    fn at(&self, xz: Vec2, distance: f32) -> f32 {
+        let along = self.along(xz);
+        let reach = distance.max(0.5 * self.step);
+        (self.sum_to(along + reach) - self.sum_to(along - reach)) / (2.0 * reach)
+    }
 }
 
 fn smoothstep01(x: f32) -> f32 {
@@ -460,19 +567,22 @@ fn bilinear_r16(texels: &[u8], size: UVec2, pos: Vec2) -> f32 {
     near * (1.0 - f.y) + far * f.y
 }
 
-/// Fades the surround's heights (`data`, a slice per layer of `size`) so the
-/// shaders can switch between sources without blending them: each layer eases
-/// to the next across the band inside its edge, and every layer takes the
-/// heightmap's heights where it lies and eases back to its own across
-/// `surround.blend` outside the heightmap's edge. Doing this per vertex instead
+/// Joins a surround's heights (`data`, a slice per layer of `size` R16 texels)
+/// so its readers can switch between sources without blending them: each layer
+/// eases to the next across the band inside its edge, and every layer takes the
+/// heightmap's heights where it lies, and beside it is shifted to meet them,
+/// easing back to its own across `surround.blend`. Doing this per vertex instead
 /// cost the Quest about 2.5 ms a frame near the edge.
-fn fade_surround_heights(
+///
+/// Public for a host that needs the same ground on the CPU, as a light baker
+/// does.
+pub fn join_surround_heights(
     data: &mut [u8],
     size: UVec2,
     surround: &TerrainSurround,
-    layers: &[SurroundLayer],
     tile: Option<TileHeights>,
 ) {
+    let layers = &surround.layers[..surround.layers.len().min(MAX_SURROUND_LAYERS)];
     let (width, height) = (size.x as usize, size.y as usize);
     let slice = width * height * 2;
     let range = (surround.max - surround.min).max(1e-6);
@@ -508,20 +618,28 @@ fn fade_surround_heights(
         // (`heightmap_holds` in surround.wesl).
         let half = 0.5 * tile.texel * tile.size.as_vec2();
         let (low, high) = (-half, half - tile.texel);
+        let offset = EdgeOffset::new(low, high, layer.texel_size, |edge| {
+            let pos = (edge - layer.center) / layer.texel_size + 0.5 * size.as_vec2();
+            tile.at(edge) - (surround.min + bilinear_r16(own, size, pos) * range)
+        });
         for y in 0..height {
             for x in 0..width {
                 let at = world(layer, x, y);
-                let outside = (low - at).max(at - high).max_element().max(0.0);
+                let outside = at.distance(at.clamp(low, high));
                 if outside >= blend {
                     continue;
                 }
-                let weight = 1.0 - smoothstep01(outside / blend);
-                let metres = tile.min + bilinear_r16(tile.texels, tile.size, at / tile.texel + 0.5 * tile.size.as_vec2()) * (tile.max - tile.min);
-                let detail = ((metres - surround.min) / range).clamp(0.0, 1.0);
                 let i = (y * width + x) * 2;
-                let here = u16::from_le_bytes([own[i], own[i + 1]]) as f32 / 65535.0;
-                let faded = here + (detail - here) * weight;
-                own[i..i + 2].copy_from_slice(&((faded * 65535.0).round() as u16).to_le_bytes());
+                let joined = if outside > 0.0 {
+                    let here = u16::from_le_bytes([own[i], own[i + 1]]) as f32 / 65535.0;
+                    let weight = 1.0 - smoothstep01(outside / blend);
+                    here + offset.at(at, outside) * weight / range
+                } else {
+                    (tile.at(at) - surround.min) / range
+                };
+                own[i..i + 2].copy_from_slice(
+                    &((joined.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes(),
+                );
             }
         }
     }
@@ -589,7 +707,7 @@ pub(crate) fn assemble_surround(
             warn!("terrain surround of {entity}: the heightmap has no R16 data to fade to, so its edge will step");
         }
         if let Some(data) = height_array.data.as_mut() {
-            fade_surround_heights(data, size, surround, layers, tile);
+            join_surround_heights(data, size, surround, tile);
         }
         let handles: Vec<Handle<Image>> = wanted.map(|handle| (*handle).clone()).collect();
         bound.heights = images.add(height_array);
@@ -833,6 +951,8 @@ pub(crate) fn init_clipmaps(
                             holes,
                             hole_count,
                             ring_half_cells: clipmap.half_width as f32,
+                            reach: clipmap.reach(),
+                            edge: fog.0.edge_light(),
                             ..DevParams::default()
                         }
                     },
@@ -1488,5 +1608,70 @@ mod tests {
         assert_eq!(image.data, data_before, "a relabel, not a transcode");
         // Already-Unorm images are left untouched (no spurious re-upload).
         assert!(!retag_r16uint(&mut image));
+    }
+
+    /// A surround 40 m under a heightmap whose edge is ridged: it meets the
+    /// edge, the ridges end within a few widths of it, and it's back on its own
+    /// heights past the blend.
+    #[test]
+    fn a_surround_meets_the_edge_without_running_it_on() {
+        const SIDE: usize = 64;
+        let encode = |metres: f32| ((metres / 200.0 * 65535.0).round() as u16).to_le_bytes();
+        // 128 m across, ridged every 16 m along Z.
+        let ridge = |z: f32| 100.0 + 10.0 * (z * std::f32::consts::TAU / 16.0).cos();
+        let tile: Vec<u8> = (0..SIDE * SIDE)
+            .flat_map(|i| encode(ridge((i / SIDE) as f32 * 2.0 - 64.0)))
+            .collect();
+        let mut data: Vec<u8> = (0..SIDE * SIDE).flat_map(|_| encode(60.0)).collect();
+        let size = UVec2::splat(SIDE as u32);
+        let surround = TerrainSurround {
+            layers: vec![SurroundLayer {
+                heightmap: Handle::default(),
+                texel_size: 8.0,
+                center: Vec2::ZERO,
+                sun: None,
+                masks: None,
+            }],
+            min: 0.0,
+            max: 200.0,
+            blend: 100.0,
+        };
+        let heights = TileHeights {
+            texels: &tile,
+            size,
+            texel: 2.0,
+            min: 0.0,
+            max: 200.0,
+        };
+        join_surround_heights(&mut data, size, &surround, Some(heights));
+        let at = |x: f32, z: f32| 200.0 * bilinear_r16(&data, size, Vec2::new(x, z) / 8.0 + 32.0);
+        assert!(
+            (at(-64.0, 0.0) - ridge(0.0)).abs() < 0.1,
+            "{} at the edge",
+            at(-64.0, 0.0)
+        );
+        assert!(
+            (at(-64.0, 8.0) - ridge(8.0)).abs() < 0.1,
+            "{} between ridges",
+            at(-64.0, 8.0)
+        );
+        let beside = [at(-88.0, 0.0), at(-88.0, 8.0)];
+        assert!(
+            (beside[0] - beside[1]).abs() < 3.0,
+            "the ridges run on: {beside:?}"
+        );
+        assert!(
+            beside[0] > 85.0,
+            "24 m out it's still up by the edge: {beside:?}"
+        );
+        assert!(
+            (at(-176.0, 0.0) - 60.0).abs() < 0.1,
+            "{} past the blend",
+            at(-176.0, 0.0)
+        );
+        assert!(
+            (at(-120.0, -120.0) - at(120.0, 120.0)).abs() < 3.0,
+            "every corner alike"
+        );
     }
 }

@@ -547,6 +547,8 @@ fn setup(
                 height_blend: 0.3,
                 normal_strength: 1.0,
                 roughness: 0.99,
+                relief: 0.0,
+                sparkle: 0.0,
                 slope: None,
                 height: None,
                 // Yields in deep hollows so gullies are clearly sediment, not a
@@ -565,6 +567,8 @@ fn setup(
                 height_blend: 0.5,
                 normal_strength: 1.3,
                 roughness: 0.96,
+                relief: 0.0,
+                sparkle: 0.0,
                 slope: Some(SlopeRule {
                     min_deg: 25.0,
                     max_deg: 55.0,
@@ -581,6 +585,8 @@ fn setup(
                 height_blend: 0.5,
                 normal_strength: 1.3,
                 roughness: 0.94,
+                relief: 0.0,
+                sparkle: 0.0,
                 slope: Some(SlopeRule {
                     min_deg: 45.0,
                     max_deg: 90.0,
@@ -601,6 +607,8 @@ fn setup(
                 height_blend: 0.6,
                 normal_strength: 1.0,
                 roughness: 0.9,
+                relief: 0.0,
+                sparkle: 0.0,
                 slope: Some(SlopeRule {
                     min_deg: 0.0,
                     max_deg: 30.0,

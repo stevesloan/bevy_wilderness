@@ -385,8 +385,13 @@ pub(crate) fn init_rvt(
         // (same as the other RVT targets), so validity carries over — unless the
         // target was blanked by a resize, which clears it in the rebake path.
         let was_valid = sun_shadow.params.valid;
-        // No ceiling tops the highest ground there is, the surround's included.
-        let top = if surround.active() { clipmap.max.max(surround.params.minmax.y) } else { clipmap.max };
+        // No ceiling tops the highest ground there is, the surround's included,
+        // but for a sun below the level, whose shadows climb.
+        let mut top = clipmap.max;
+        if surround.active() {
+            let climb = (-sun_direction.y / sun_direction.xz().length().max(1e-4)).max(0.0);
+            top = top.max(surround.params.minmax.y) + climb * 0.5 * surround.world_size;
+        }
         sun_shadow.params = crate::SunShadowParams::pending(world_size, clipmap.min, top);
         sun_shadow.params.valid = was_valid;
         rvt.initialized = true;

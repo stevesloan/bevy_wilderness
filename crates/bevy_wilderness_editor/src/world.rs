@@ -282,6 +282,9 @@ pub struct WorldImported {
     pub error: Option<String>,
     /// On success, which source answered and at what ground resolution.
     pub note: Option<String>,
+    /// On success, the world Y real sea level landed at: the import moves the
+    /// ground to fit the terrain's range.
+    pub sea_level: Option<f32>,
 }
 
 /// Present on a terrain while its import downloads and resamples. A UI reads
@@ -300,6 +303,8 @@ pub struct WorldImportRun {
 struct Finished {
     heights: Vec<f32>,
     note: String,
+    /// World Y.
+    sea_level: f32,
     surround: Option<ImportedSurround>,
 }
 
@@ -411,10 +416,12 @@ pub(crate) fn apply_finished_imports(
         };
         commands.entity(entity).remove::<WorldImportRun>();
         let mut note = None;
+        let mut sea_level = None;
         let error = match result {
             Ok(finished) => {
                 let heights = finished.heights;
                 note = Some(finished.note);
+                sea_level = Some(finished.sea_level);
                 match finished.surround {
                     Some(surround) => commands.entity(entity).insert(surround),
                     None => commands.entity(entity).remove::<ImportedSurround>(),
@@ -448,6 +455,7 @@ pub(crate) fn apply_finished_imports(
             terrain: entity,
             error,
             note,
+            sea_level,
         });
     }
 }
@@ -825,6 +833,7 @@ impl ImportJob {
         Ok(Finished {
             heights,
             note,
+            sea_level: self.min - floor * self.vertical_scale,
             surround,
         })
     }
@@ -1199,6 +1208,19 @@ mod tests {
             .heights;
         let peak = heights.iter().copied().fold(f32::MIN, f32::max);
         assert_eq!(peak, 0.1, "over-range relief must clamp to the ceiling");
+    }
+
+    #[test]
+    fn sea_level_lands_with_the_ground() {
+        let terrain = terrain(32, 100.0, -500.0, 10_000.0);
+        let mut cfg = settings(0.0, 0.0);
+        cfg.vertical_scale = 2.0;
+        let job = || ImportJob::new(&terrain, &cfg, tile_sources(ramp_fetch()));
+        let (elevations, _) = job().read_source().expect("must read");
+        let done = job().run().expect("must run");
+        for (elevation, height) in elevations.iter().zip(&done.heights) {
+            assert!((done.sea_level + elevation * 2.0 - height).abs() < 0.01);
+        }
     }
 
     #[test]

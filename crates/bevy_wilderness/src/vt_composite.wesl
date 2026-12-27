@@ -365,14 +365,30 @@ fn whiteout(tn: vec3<f32>, n: vec3<f32>, b: mat3x3<f32>) -> vec3<f32> {
         + b[2] * (abs(tn.z) * dot(n, b[2]));
 }
 
+// A step or two of the heightmap in a steep face can lie flat enough for grass
+// or snow, but drawn from above and seen from the side each is a drip. The
+// layers' slope is no gentler than the ground's this many metres either side, less
+// the slack that lets a real ledge or a cliff's edge keep its own.
+// `shared::surface` in the game places footsteps by the same rule.
+const LEDGE: f32 = 6.0;
+const LEDGE_SLACK: f32 = 0.21;
+
+fn layer_slope(world_xz: vec2<f32>, normal: vec3<f32>, step: f32) -> f32 {
+    let slope = acos(clamp(normal.y, -1.0, 1.0));
+    if step >= LEDGE {
+        return slope;
+    }
+    return max(slope, acos(clamp(geo_normal(world_xz, LEDGE).y, -1.0, 1.0)) - LEDGE_SLACK);
+}
+
 fn splat_terrain(
     p: vec3<f32>,
     dp_dx: vec3<f32>,
     dp_dy: vec3<f32>,
     normal: vec3<f32>,
+    slope: f32,
     cavity: f32,
 ) -> SplatResult {
-    let slope = acos(clamp(normal.y, -1.0, 1.0));
     let height = p.y;
 
     var w = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
@@ -498,7 +514,7 @@ fn baked_region_sample(i: u32, xz: vec2<f32>, n: vec3<f32>) -> vec4<f32> {
     let inner = clamp(local * size, half_texel, size - half_texel);
     let color = textureSampleLevel(baked_light_atlas, light_sampler, region.color.xy + inner, 0.0);
     let direction = textureSampleLevel(baked_light_atlas, light_sampler, region.direction.xy + inner, 0.0);
-    let d = normalize(direction.xyz * 2.0 - 1.0);
+    let d = direction.xyz * 2.0 - 1.0;
     let scale = (0.5 * dot(n, d) + 0.5) / max(direction.w, 0.05);
     return vec4<f32>(color.rgb * scale, color.a);
 }
@@ -532,17 +548,22 @@ fn lit_texel(xz: vec2<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     }
     let count = light.baked.count;
     if count > 0u && baked_region_contains(0u, xz) {
-        var baked = baked_region_sample(0u, xz, n);
-        for (var i = 1u; i < count; i++) {
+        var baked = vec4<f32>(0.0);
+        var left = 1.0;
+        for (var k = count; k > 0u && left > 0.0; k--) {
+            let i = k - 1u;
             if !baked_region_contains(i, xz) {
                 continue;
             }
             let world = light.baked.regions[i].world;
             let edge = min(min(xz.x - world.x, world.z - xz.x), min(xz.y - world.y, world.w - xz.y));
-            baked = mix(baked, baked_region_sample(i, xz, n), smoothstep(0.0, light.baked.patch_fade, edge));
+            let weight = select(smoothstep(0.0, light.baked.patch_fade, edge), 1.0, i == 0u);
+            baked += baked_region_sample(i, xz, n) * (left * weight);
+            left *= 1.0 - weight;
         }
         indirect = baked.rgb * light.baked.exposure;
-        visible = baked.a;
+        // Over a surround, its own shadow is finer than the baked one.
+        visible = select(min(baked.a, visible), baked.a, in_heightmap(xz));
     }
     let sun = light.sun_color.rgb * saturate(dot(n, light.sun_direction.xyz)) / 3.14159265 * visible;
     return albedo * (indirect + sun);
@@ -565,10 +586,12 @@ fn fragment(@builtin(position) position: vec4<f32>) -> CompositeOutput {
     let world_xz = draw.origin + position.xy * draw.texel;
     let height = terrain_height(world_xz);
     let cavity = cavity_at(world_xz, height);
-    let normal = geo_normal(world_xz, max(draw.texel, height_texel_at(world_xz)));
+    let step = max(draw.texel, height_texel_at(world_xz));
+    let normal = geo_normal(world_xz, step);
+    let slope = layer_slope(world_xz, normal, step);
     // Derivatives in uniform control flow, for the layer samples' mip selection.
     let p = vec3<f32>(world_xz.x, height, world_xz.y);
-    let splat = splat_terrain(p, dpdx(p), dpdy(p), normal, cavity);
+    let splat = splat_terrain(p, dpdx(p), dpdy(p), normal, slope, cavity);
     var out: CompositeOutput;
     // Alpha is the cavity, and past the heightmap's say the sun on the
     // surround's ground, which the main pass reads where its field ends.
@@ -580,7 +603,8 @@ fn fragment(@builtin(position) position: vec4<f32>) -> CompositeOutput {
     @if(VT_LIT) {
         out.albedo = vec4<f32>(lit_texel(world_xz, splat.normal, splat.color), spare);
     }
-    out.normal = vec4<f32>(oct_encode(splat.normal), splat.roughness, 1.0);
+    // Alpha is the colour's brightness before the light, for `simple_ground`.
+    out.normal = vec4<f32>(oct_encode(splat.normal), splat.roughness, dot(splat.color, vec3<f32>(0.2126, 0.7152, 0.0722)));
     out.weights = splat.weights;
     return out;
 }

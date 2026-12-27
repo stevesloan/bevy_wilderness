@@ -16,15 +16,18 @@ pub const MAX_BAKED_LIGHT_REGIONS: usize = 8;
 /// - **colour:** RGB irradiance / π in the scene's light units (what a
 ///   Lambertian surface of albedo 1 reflects), A the share of the sun the
 ///   ground sees, 0..1;
-/// - **direction:** RGB the dominant incoming direction as `d * 0.5 + 0.5`,
-///   A the rebalance `w = 0.5·n0·d + 0.5` against the normal `n0` it was baked
-///   for, so `(0.5·n·d + 0.5) / w` re-aims the light at the shading normal.
+/// - **direction:** RGB the mean incoming direction as `d * 0.5 + 0.5`, its
+///   length how far the light comes from one way (0 for evenly from all round,
+///   1 for all from there), A the rebalance `w = 0.5·n0·d + 0.5` against the
+///   normal `n0` it was baked for, so `(0.5·n·d + 0.5) / w` re-aims the light at
+///   the shading normal. A reader mustn't normalize `d`: the light would no
+///   longer be the baked one at `n0`.
 #[derive(Component, Clone, Debug)]
 pub struct TerrainBakedLight {
     pub atlas: Handle<Image>,
-    /// The first covers the whole terrain; later ones are denser patches over
-    /// parts of it. Where several cover a point, the last wins, faded in over
-    /// [`patch_fade`](Self::patch_fade) at its edge.
+    /// The first covers everything the bake lit, a surround too if it did;
+    /// later ones are denser, over parts of it. Where several cover a point, the
+    /// last wins, faded in over [`patch_fade`](Self::patch_fade) at its edge.
     pub regions: Vec<BakedLightRegion>,
     /// Scales the stored colour into the scene's light units.
     pub exposure: f32,

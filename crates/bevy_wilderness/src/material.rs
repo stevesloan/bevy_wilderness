@@ -82,6 +82,9 @@ pub(crate) struct DevParams {
     /// `Clipmap::half_width` in cells — each ring's extent in its own cells,
     /// for the vertex shader's geomorph band.
     pub(crate) ring_half_cells: f32,
+    /// [`Clipmap::reach`](crate::Clipmap::reach), where the ground fades out.
+    pub(crate) reach: f32,
+    pub(crate) edge: crate::EdgeLight,
     /// The texture clipmap's levels, kept current by `vt::update_vt`.
     pub(crate) vt: crate::vt::VtParams,
     /// The clipmap's [`TerrainSurround`](crate::TerrainSurround); read only
@@ -115,6 +118,8 @@ impl Default for DevParams {
             holes: HoleBuffer::default(),
             hole_count: 0,
             ring_half_cells: 128.0,
+            reach: 1.0e9,
+            edge: crate::EdgeLight::default(),
             vt: crate::vt::VtParams::default(),
             surround: SurroundParams::default(),
         }
@@ -144,6 +149,10 @@ pub(crate) struct DetailParams {
     micro_near: f32,
     micro_far: f32,
     micro_strength: f32,
+    /// Per layer, [`TerrainLayer::relief`](crate::TerrainLayer::relief) and
+    /// [`sparkle`](crate::TerrainLayer::sparkle).
+    layer_relief: Vec4,
+    layer_sparkle: Vec4,
 }
 
 impl DetailParams {
@@ -171,6 +180,8 @@ impl DetailParams {
             micro_near: d.micro_near,
             micro_far: d.micro_far.max(d.micro_near + 1e-3),
             micro_strength: d.micro_strength,
+            layer_relief: lanes(&|l| l.relief.max(0.0), 0.0),
+            layer_sparkle: lanes(&|l| l.sparkle.max(0.0), 0.0),
         }
     }
 }

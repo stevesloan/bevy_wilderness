@@ -6,7 +6,7 @@
 
 use bevy::{
     color::{Color, ColorToComponents},
-    math::{Vec2, Vec3},
+    math::{Vec2, Vec3, Vec4},
     reflect::Reflect,
     render::render_resource::ShaderType,
 };
@@ -14,6 +14,115 @@ use bevy::{
 /// The share of sunlight scattered evenly that goes any one way: 1 / 4π, as
 /// `fog_functions.wesl`'s `EVEN_SHARE`.
 const EVEN_SHARE: f32 = 0.079_577_47;
+
+const EDGE_TEXELS: usize = EdgeLight::COLUMNS * EdgeLight::ROWS;
+
+/// The sky about the horizon, for the end of the ground to fade into: whatever
+/// the sky shows in a direction, the last of the ground there takes.
+#[derive(ShaderType, Clone, Copy, PartialEq, Reflect, Debug)]
+pub struct EdgeLight {
+    /// Radiance in cd/m², a row for each height from [`DOWN`](Self::DOWN) under
+    /// the horizon up, of a column for each turn from the sun. `w` is unused.
+    sky: [Vec4; EDGE_TEXELS],
+    /// Sine of the sky's horizon, under level for an eye high up.
+    horizon: f32,
+    /// Radians from +X toward +Z.
+    sun_azimuth: f32,
+}
+
+// The table's layout matches `sky_at_edge` in `terrain.wesl`.
+impl EdgeLight {
+    /// Closest together toward the sun, where the sky changes fastest. The first
+    /// lies opposite it.
+    pub const COLUMNS: usize = 32;
+    /// Closest together at the horizon, for the same reason. Two meet there, one
+    /// from either side, so a sharp horizon stays sharp.
+    pub const ROWS: usize = Self::ROWS_UNDER + 4;
+    const ROWS_UNDER: usize = 8;
+    /// Sines from the horizon to the lowest row and the highest.
+    pub const DOWN: f32 = 0.22;
+    pub const UP: f32 = 0.12;
+    /// How far off the horizon the two rows that meet there are read.
+    const BESIDE: f32 = 0.002;
+
+    /// Read from `radiance_toward` a row's height and a world direction at it, for
+    /// a sky whose horizon lies at sine `horizon`.
+    pub fn read(
+        horizon: f32,
+        toward_sun: Vec3,
+        radiance_toward: impl Fn(usize, Vec3) -> Vec3,
+    ) -> Self {
+        let sun_azimuth = toward_sun.z.atan2(toward_sun.x);
+        let mut sky = [Vec4::ZERO; EDGE_TEXELS];
+        for (i, texel) in sky.iter_mut().enumerate() {
+            let across = (i % Self::COLUMNS) as f32 / (Self::COLUMNS / 2) as f32 - 1.0;
+            let azimuth = sun_azimuth + across * across.abs() * std::f32::consts::PI;
+            let y = (horizon + Self::rise(i / Self::COLUMNS)).clamp(-1.0, 1.0);
+            let flat = (1.0 - y * y).sqrt();
+            *texel = radiance_toward(
+                i / Self::COLUMNS,
+                Vec3::new(flat * azimuth.cos(), y, flat * azimuth.sin()),
+            )
+            .extend(0.0);
+        }
+        Self {
+            sky,
+            horizon,
+            sun_azimuth,
+        }
+    }
+
+    /// Sine from the horizon to `row`.
+    pub fn rise(row: usize) -> f32 {
+        let square = |k: usize, of: usize| (k as f32 / of as f32).powi(2);
+        if row < Self::ROWS_UNDER {
+            let last = Self::ROWS_UNDER - 1;
+            -(Self::DOWN * square(last - row, last)).max(Self::BESIDE)
+        } else {
+            let above = Self::ROWS - Self::ROWS_UNDER - 1;
+            (Self::UP * square(row - Self::ROWS_UNDER, above)).max(Self::BESIDE)
+        }
+    }
+
+    /// What the end of the ground takes toward `direction`, as the shader reads
+    /// it.
+    pub fn toward(&self, direction: Vec3) -> Vec3 {
+        let turn = direction.z.atan2(direction.x) - self.sun_azimuth;
+        let turn = turn - std::f32::consts::TAU * (turn / std::f32::consts::TAU).round();
+        let across = (1.0 + turn.signum() * (turn.abs() / std::f32::consts::PI).sqrt())
+            * (Self::COLUMNS / 2) as f32;
+        let rise = direction.y - self.horizon;
+        let last = Self::ROWS_UNDER - 1;
+        let (row, top) = if rise < 0.0 {
+            (
+                last as f32 * (1.0 - (-rise / Self::DOWN).min(1.0).sqrt()),
+                last,
+            )
+        } else {
+            let above = (Self::ROWS - Self::ROWS_UNDER - 1) as f32;
+            (
+                Self::ROWS_UNDER as f32 + above * (rise / Self::UP).min(1.0).sqrt(),
+                Self::ROWS - 1,
+            )
+        };
+        let at = |column: usize, row: usize| {
+            self.sky[row.min(top) * Self::COLUMNS + column % Self::COLUMNS]
+        };
+        let (c, r) = (across as usize, row as usize);
+        let along = |r: usize| at(c, r).lerp(at(c + 1, r), across.fract());
+        along(r).lerp(along(r + 1), row.fract()).truncate()
+    }
+}
+
+impl Default for EdgeLight {
+    fn default() -> Self {
+        Self {
+            sky: [Vec4::ZERO; EDGE_TEXELS],
+            horizon: 0.0,
+            sun_azimuth: 0.0,
+        }
+    }
+}
 
 /// Height-fog parameters.
 #[derive(Clone)]
@@ -75,6 +184,10 @@ pub struct HeightFog {
     pub aerosol_density: f32,
     /// 1/m, as `falloff`, for the aerosols.
     pub aerosol_falloff: f32,
+    /// The sky's light about the horizon, which is what's behind the end of the
+    /// ground. The haze's own won't do: it's the air's near the eye, and the
+    /// sky down there is lit through all the air beyond. `None` keeps the haze's.
+    pub edge: Option<EdgeLight>,
     /// The fog shadow volume's size ([`crate::FogShadowVolume`]): with one,
     /// mist in a shaded valley loses the sun it can't see, and a ridge between
     /// the eye and the sun cuts a dark shaft into the haze. `None` shades the
@@ -99,6 +212,19 @@ pub struct HeightFog {
 }
 
 impl HeightFog {
+    pub(crate) fn edge_light(&self) -> EdgeLight {
+        self.edge.unwrap_or_else(|| {
+            let color = self.haze_color.to_linear().to_vec3();
+            let g = self.haze_glow_width.clamp(Vec3::ZERO, Vec3::splat(0.99));
+            EdgeLight::read(0.0, self.sun_direction, |_, toward| {
+                // `haze_light` in fog_functions.wesl.
+                let cos_sun = toward.dot(self.sun_direction);
+                let glow = (Vec3::ONE - g * g) / (Vec3::ONE + g * g - 2.0 * g * cos_sun).powf(1.5);
+                color + self.haze_back * cos_sun * cos_sun + self.haze_glow * glow
+            })
+        })
+    }
+
     /// Whether any layer has density.
     pub fn is_on(&self) -> bool {
         self.density + self.molecule_density + self.aerosol_density > 0.0
@@ -149,6 +275,7 @@ impl Default for HeightFog {
             molecule_falloff: 0.0,
             aerosol_density: 0.0,
             aerosol_falloff: 0.0,
+            edge: None,
             shadow: None,
             haze_back: Vec3::ZERO,
             haze_glow: Vec3::ZERO,
@@ -275,5 +402,57 @@ impl From<&HeightFog> for HeightFogParams {
             pool_inv_size: Vec2::ZERO,
             pool_steps: fog.pool_steps.clamp(1, 16),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sunrise seen from high up: a glow round the sun that widens as it
+    /// fades, over a horizon the ground under it cuts off sharply. The table
+    /// gives back each direction's light.
+    #[test]
+    fn the_edge_takes_the_sky_behind_it() {
+        let sun = Vec3::new(-0.6, -0.03, 0.8).normalize();
+        let horizon = -0.037;
+        let sky = |toward: Vec3| {
+            let glow = 2000.0 * (-toward.angle_between(sun) * 6.0).exp();
+            let down = ((horizon - toward.y) * 5.0).max(0.0);
+            let ground = if toward.y < horizon { 0.5 } else { 1.0 };
+            (Vec3::new(400.0, 500.0, 700.0) + Vec3::new(1.0, 0.7, 0.4) * glow)
+                * ground
+                * (1.0 - down).max(0.2)
+        };
+        let edge = EdgeLight::read(horizon, sun, |_, toward| sky(toward));
+        for degrees in [
+            0.0f32, 1.0, 4.0, 9.0, 20.0, 45.0, 90.0, 179.0, 181.0, 300.0, 355.0,
+        ] {
+            for y in [-0.2, -0.12, -0.06, -0.045, -0.04, -0.034, -0.02, 0.03] {
+                let azimuth = sun.z.atan2(sun.x) + degrees.to_radians();
+                let flat = f32::sqrt(1.0 - y * y);
+                let toward = Vec3::new(flat * azimuth.cos(), y, flat * azimuth.sin());
+                let (want, got) = (sky(toward), edge.toward(toward));
+                let off = ((got - want) / want).abs().max_element();
+                assert!(
+                    off < 0.06,
+                    "{degrees} degrees round at {y}: {got} for {want}"
+                );
+            }
+        }
+    }
+
+    /// With no sky read, the edge is the haze's own light.
+    #[test]
+    fn without_a_sky_the_edge_is_the_haze() {
+        let fog = HeightFog {
+            haze_color: Color::linear_rgb(300.0, 400.0, 500.0),
+            ..Default::default()
+        };
+        let got = fog.edge_light().toward(Vec3::new(0.7, -0.05, 0.7));
+        assert!(
+            (got - Vec3::new(300.0, 400.0, 500.0)).abs().max_element() < 0.01,
+            "{got}"
+        );
     }
 }

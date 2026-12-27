@@ -60,6 +60,18 @@ fn terrain_height(world_xz: vec2<f32>) -> f32 {
     return h * (minmax.y - minmax.x) + minmax.x;
 }
 
+// Whether there is any ground at `world_xz`: a surround ends where its last
+// layer does, and under a sun below the level it stands above, ground carried on
+// past that would shadow everything.
+fn ground_reaches(world_xz: vec2<f32>) -> bool {
+    if surround.count == 0u {
+        return true;
+    }
+    let layer = surround.layers[surround.count - 1u];
+    let half = 0.5 * layer.z * vec2<f32>(textureDimensions(surround_texture));
+    return all(abs(world_xz - layer.xy) < half);
+}
+
 // The sun shadow ceiling: the world height at which the sun ray grazing this
 // column's last occluder passes. A point (x, y, z) is lit exactly when
 // `y >= ceiling(x, z)` — occlusion by a heightfield under a fixed sun is a 2D
@@ -74,14 +86,16 @@ fn terrain_height(world_xz: vec2<f32>) -> f32 {
 //
 // Returns `vec2(ceiling, occluder_distance)`.
 fn shadow_ceiling(world_xz: vec2<f32>) -> vec2<f32> {
-    // Geometric growth reaches 6 km in ~210 steps. Each step must stay short
+    // Geometric growth reaches 6 km in ~210 steps, and the far side of a
+    // surround in ~320: under a low sun, mountains outside the heightmap shadow
+    // it from tens of kilometres off. Each step must stay short
     // enough not to jump an occluder: at 1.12 (~50 steps) a ridge between two
     // samples went unseen and the ceiling came out low in ~10% of columns,
     // leaking sun into the ground's shadow near its edges and onto meshes in
     // it. Checked against a 1 m march on a 4096² heightmap: 1.02 leaves <0.1%.
-    const STEPS = 256;
-    const MAX_DIST = 6000.0;
+    const STEPS = 340;
     const GROWTH = 1.02;
+    let max_distance = select(6000.0, 60000.0, surround.count > 0u);
     let STEP0 = texel_size * 1.0;
 
     // The column's own ground is the floor of the ceiling: at t = 0 the terrain
@@ -107,7 +121,7 @@ fn shadow_ceiling(world_xz: vec2<f32>) -> vec2<f32> {
     var step = STEP0;
     var t = STEP0;
     for (var i = 0; i < STEPS; i++) {
-        if t > MAX_DIST {
+        if t > max_distance || !ground_reaches(world_xz + dir * t) {
             break;
         }
         // Nothing beyond here can win: even terrain at max height would graze

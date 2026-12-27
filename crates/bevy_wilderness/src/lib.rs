@@ -23,13 +23,13 @@ mod vt_render;
 
 pub use baked_light::{BakedLightRegion, MAX_BAKED_LIGHT_REGIONS, TerrainBakedLight};
 pub use clipmap::{
-    CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, SurroundLayer, TerrainLayer, TerrainMasks, TerrainSurround, MAX_SURROUND_LAYERS,
+    CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, SurroundLayer, TerrainLayer, TerrainMasks, TerrainSurround, TileHeights, MAX_SURROUND_LAYERS, join_surround_heights,
 };
 #[cfg(feature = "editing")]
 pub use clipmap::{ClipmapStamp, RebakeRequested, ReplaceSurroundSun};
 pub use fog_shadow::{FogShadowSize, FogShadowViewer, FogShadowVolume};
 pub use eye_sun::EyeSunlight;
-pub use height_fog::{HeightFog, HeightFogParams};
+pub use height_fog::{EdgeLight, HeightFog, HeightFogParams};
 pub use height_mips::TerrainHeightMips;
 pub use holes::{HoleShape, MAX_HOLES};
 /// Public under `editing` so editor crates reuse the world↔texel + bilinear math

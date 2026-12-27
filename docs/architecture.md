@@ -140,11 +140,14 @@ four `textureLoad`s (`height_bilinear`) → `min + h · (max − min)`.
   height read goes through one function (`base_height_at` / `ring_height_at`,
   `terrain_height` in the composite and the bake, all on `surround.wesl`):
   the heightmap inside, the surround outside, and one layer of it at a
-  point, switched hard. The fades are in the data: `fade_surround_heights`
+  point, switched hard. The fades are in the data: `join_surround_heights`
   eases each layer into the next across 16 texels inside its edge, sets
-  every layer to the heightmap's heights where it lies, and eases back to
-  the layer's own across `blend` metres outside the heightmap's edge (the
-  heightmap's heights clamp to the surround's range there). Fading in the
+  every layer to the heightmap's heights where it lies, and shifts it beside
+  the heightmap's edge to meet it, easing back across `blend` metres (heights
+  clamp to the surround's range). The shift is averaged along the edge over as
+  far as a point is from it, so the edge's broad rise carries on and its bumps
+  don't run out as ridges. It is public, for a light baker that needs the same
+  ground on the CPU. Fading in the
   vertex shader instead cost the Quest 3 about 2.5 ms a frame near the edge,
   for the arithmetic, not the reads (2026-12-06). Masks and the sun still
   fade in the composite, across `blend` inside the edge. The texture
@@ -155,11 +158,13 @@ four `textureLoad`s (`height_bilinear`) → `min + h · (max − min)`.
     alpha past the heightmap's say (the cavity's place), and the main pass
     reads it there where the shadow field ends, so it costs no fetch. Simple
     shading lights the texel with it. The field's own bake marches over the
-    surround, so far ground shadows the terrain.
+    surround to its far side, so far ground shadows the terrain.
   - **Its masks** are a layer's optional `masks` image, read past the
     heightmap as the clipmap's masks are within it.
-  - Baked light, `Heightfield` and a collider built from the heightmap stop at
-    the heightmap: keep play out of the blend band.
+  - `Heightfield` and a collider built from the heightmap stop at the
+    heightmap. Baked light goes as far as its regions do: where one lies past
+    the heightmap, the surround takes its light from it, and its shadow from
+    the darker of the region's and the `sun` image's, which is finer.
 - **Looping terrain** wraps texel indices toroidally (flags bit 3); the
   heightmap tiles infinitely with no seam.
 - **Holes** (`WILDERNESS_HOLES`, vertex stage only): a vertex inside a hole
@@ -179,6 +184,15 @@ the coarse quad's (+x, +z) diagonal at its centre (`coarse_height_at`). At the
 seam the two rings match exactly. The band finishes 4 cells inside the ring
 edge to cover snap lag, and assumes the camera is the clipmap target.
 `DevParams::ring_half_cells` carries `Clipmap::half_width` to the shader.
+
+**Far peaks.** With the height mips on, a ring reads every 2ⁿth heightmap texel,
+and steps over a summit between two. From mip 3 (`FIRST_LIFTED`) each texel is
+raised by the most the ground within half a cell stands over the ring's surface,
+so peaks keep their height and an even slope stays put (`lift_to_peaks`).
+
+**The end.** Over the last 15% of `Clipmap::reach` the haze thickens until
+nothing shows through and takes the colour of `HeightFog::edge`, the sky's light
+just under the horizon, so the last ring's straight edge doesn't show.
 
 ## 5. Material — `GridMaterial`
 
@@ -229,7 +243,7 @@ one solid + one wireframe instance per clipmap, shared by all rings.
 | Array | Format | Channels |
 | ----- | ------ | -------- |
 | albedo | `Rgba8UnormSrgb` | rgb albedo · a cavity |
-| normal | `Rgba8Unorm` | rg octahedral world normal · b roughness · a unused; second half: each layer's share, rgba |
+| normal | `Rgba8Unorm` | rg octahedral world normal · b roughness · a the colour's brightness unlit, which stops Simple's near detail brightening snow past snow; second half: each layer's share, rgba |
 
 The albedo array is `vt_size`² × levels and the normal array twice that, built once the heightmap loads (placeholders
 until then, replaced in place so material bindings stay valid). Level 0's texel
@@ -295,7 +309,9 @@ terrain.
   Cavity placement is what lets sediment collect in gullies and ridges stay
   bare, which slope and height can't tell apart. A layer with no rules
   is present everywhere (the "base layer" pattern, which keeps boundaries
-  organic). Weights then go through **height blending**
+  organic). The slope is no gentler than the ground's 6 m either side, less 12°
+  (`layer_slope`): a flat texel or two in a cliff would take grass or snow,
+  drawn as a drip down its face. Weights then go through **height blending**
   (`weight + albedo.a · height_blend`, keeping layers within 0.2 of the max),
   so grass fills the cracks between rocks instead of cross-fading. Every layer
   is sampled with **hex (stochastic) tiling** (Mikkelsen, 3 taps) to kill
@@ -321,8 +337,8 @@ and 3 hex taps × 3 textures × 4 layers.
 
 **Shadow ceiling** (`shadow_ceiling`). For each column, the height below which
 the terrain shadows it (and the occluder distance for penumbra width) — §7. A
-march toward the sun out to 6 km whose steps grow by 2% (~210 samples): coarser
-growth steps over ridges, so the ceiling comes out low and sun leaks into the
+march toward the sun out to 6 km, or the far side of a surround, whose steps grow
+by 2% (~210 samples, or ~320): coarser growth steps over ridges, so the ceiling comes out low and sun leaks into the
 shadow near its edges.
 
 `init_rvt` waits for the heightmap **and** a `DirectionalLight`; the bake's sun
@@ -393,9 +409,9 @@ There are **no realtime shadow passes in normal rendering** — terrain is
    drawn from above, so its texels stretch down a steep face and blur it. Where
    the smooth normal is steeper than about 37° (whole by 53°), `cliff_sample`
    reads the layers again from the side, at the clipmap's own tiling: once at the
-   pixel's sharpness and once at the texels'. The first over the second is the
-   brightness the texels lost, multiplied back into the clipmap's colour, and the
-   normal comes with it. To spare flat ground the smooth normal's reads, a pixel
+   pixel's sharpness and once at the texels'. Their heights choose the material
+   per pixel, so a boundary follows the rock and not the stretched texels, and the
+   colour, normal and near field's leads all come from that. To spare flat ground the smooth normal's reads, a pixel
    is first tested by its triangle's slope and the clipmap's normal, whichever is
    steeper: by the triangle's alone, the detail stops at some triangles' edges.
 3. **Near field**, faded by camera distance (`DetailConfig.near/far`) and
@@ -413,6 +429,10 @@ There are **no realtime shadow passes in normal rendering** — terrain is
      `micro_near/far`; the blend edge widens past it. The clipmap's
      colour over the plain mix of the same layers' means carries its macro
      variation (tints, broad tiling) onto the near colour, as brightness.
+     A layer with `relief` is read where the pixel's ray lands in its height, that
+     many metres deep, and shaded by its own height toward the sun (`relief_at`),
+     within 90 m; one with `sparkle` gets the flash of single crystals that mirror
+     the sun at the eye, within 70 m.
    - **Single-layer detail (standalone): grain over the clipmap.** Reads the
      layers' weights with one filtered fetch, and multiplies the leading
      material's **unit-mean** brightness (`da / da_mean`) into the clipmap's
@@ -434,7 +454,8 @@ There are **no realtime shadow passes in normal rendering** — terrain is
      `affects_lightmapped_mesh_diffuse` leaves its diffuse to the bake, as
      Bevy does for lightmapped meshes;
    - **baked light**, when a `TerrainBakedLight` covers the point: its
-     irradiance re-aimed at the shading normal replaces the environment map's
+     irradiance re-aimed at the shading normal (the stored direction's length
+     says how directional it is, so it isn't normalized) replaces the environment map's
      diffuse and the flat ambient, its sun visibility replaces the field's,
      and environment reflections are scaled by how much sky it holds;
    - environment map diffuse along the shading normal, with colored

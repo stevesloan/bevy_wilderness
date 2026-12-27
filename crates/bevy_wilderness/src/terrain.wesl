@@ -116,8 +116,19 @@ struct DevParams {
     // Clipmap half-width in cells: each ring spans half_width × its cell size
     // from its center. Drives the geomorph band.
     ring_half_cells: f32,
+    // Metres from the viewer to where the rings end, and what the ground fades
+    // into there.
+    reach: f32,
+    edge: EdgeLight,
     vt: VtParams,
     surround: Surround,
+}
+// Matches `EdgeLight` in `height_fog.rs`. Index it in place: by value, it's
+// 6 KB on the stack.
+struct EdgeLight {
+    sky: array<vec4<f32>, 384>,
+    horizon: f32,
+    sun_azimuth: f32,
 }
 // Matches `VtLevelGpu`.
 struct VtLevel {
@@ -178,6 +189,68 @@ fn fog_copy() -> HeightFog {
     );
 }
 
+// The rings end in a straight line. Over the last of their reach the haze
+// thickens until nothing shows through and takes the colour of the sky behind,
+// so the ground runs out as the air does.
+const EDGE_START: f32 = 0.85;
+const EDGE_HAZE: f32 = 6.0;
+// The table's layout: `EdgeLight::COLUMNS`, `ROWS_UNDER`, `ROWS`, `DOWN` and `UP`.
+const EDGE_COLUMNS: u32 = 32u;
+const EDGE_ROWS_UNDER: u32 = 8u;
+const EDGE_ROWS: u32 = 12u;
+const EDGE_DOWN: f32 = 0.22;
+const EDGE_UP: f32 = 0.12;
+
+@if(WILDERNESS_SHADE)
+fn edge_share(world: vec3<f32>) -> f32 {
+    let away = distance(world.xz, view.world_position.xz) / max(dev.reach, 1.0);
+    return smoothstep(EDGE_START, 1.0, away);
+}
+
+@if(WILDERNESS_SHADE)
+fn haze_at_edge(layers: vec3<f32>, share: f32) -> vec3<f32> {
+    return layers + vec3<f32>(0.0, 0.0, EDGE_HAZE * share * share * share);
+}
+
+// The sky's light toward `dir`. Matches `EdgeLight::toward`.
+@if(WILDERNESS_SHADE)
+fn sky_at_edge(dir: vec3<f32>) -> vec3<f32> {
+    let turn = atan2(dir.z, dir.x) - dev.edge.sun_azimuth;
+    let from_sun = turn - 6.2831853 * round(turn / 6.2831853);
+    let across = (1.0 + sign(from_sun) * sqrt(abs(from_sun) / 3.14159265)) * f32(EDGE_COLUMNS / 2u);
+    let rise = dir.y - dev.edge.horizon;
+    var row = f32(EDGE_ROWS_UNDER - 1u) * (1.0 - sqrt(clamp(-rise / EDGE_DOWN, 0.0, 1.0)));
+    var top = EDGE_ROWS_UNDER - 1u;
+    if rise >= 0.0 {
+        row = f32(EDGE_ROWS_UNDER) + f32(EDGE_ROWS - EDGE_ROWS_UNDER - 1u) * sqrt(min(rise / EDGE_UP, 1.0));
+        top = EDGE_ROWS - 1u;
+    }
+    let c = u32(across);
+    let r = u32(row);
+    let left = c % EDGE_COLUMNS;
+    let right = (c + 1u) % EDGE_COLUMNS;
+    let low = min(r, top) * EDGE_COLUMNS;
+    let high = min(r + 1u, top) * EDGE_COLUMNS;
+    let under = mix(dev.edge.sky[low + left].rgb, dev.edge.sky[low + right].rgb, fract(across));
+    let over = mix(dev.edge.sky[high + left].rgb, dev.edge.sky[high + right].rgb, fract(across));
+    return mix(under, over, fract(row));
+}
+
+@if(WILDERNESS_SHADE)
+fn fog_at_edge(share: f32, world: vec3<f32>) -> HeightFog {
+    var here = fog_copy();
+    if share <= 0.0 {
+        return here;
+    }
+    // All of it in the even term, so the edge is the sky's colour however the
+    // sun's own terms run.
+    here.haze_color = mix(here.haze_color, sky_at_edge(normalize(world - view.world_position)), share);
+    here.haze_back *= 1.0 - share;
+    here.haze_glow *= 1.0 - share;
+    return here;
+}
+
+@if(WILDERNESS_SHADE)
 fn sun_shadow_copy() -> SunShadowParams {
     return SunShadowParams(
         dev.sun_shadow.inv_world_size,
@@ -211,6 +284,10 @@ struct DetailParams {
     micro_near: f32,
     micro_far: f32,
     micro_strength: f32,
+    // Per layer, how deep its near relief is cut (m); 0 = flat.
+    layer_relief: vec4<f32>,
+    // Per layer, how strongly its grains glint in the sun; 0 = none.
+    layer_sparkle: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(129) var<uniform> detail: DetailParams;
 @group(constants::MATERIAL_BIND_GROUP) @binding(130) var detail_orm_array: texture_2d_array<f32>;
@@ -287,9 +364,9 @@ fn base_height_at(xz: vec2<f32>) -> f32 {
 
 // The heightmap mip a ring with cells of `cell` metres reads one texel a vertex
 // from, or -1 for a bilinear read of the heightmap. Flags bit1 says the
-// heightmap is a chain whose mip n keeps every 2^n-th texel and that every ring
-// vertex lands on a texel of its level (`height_mips.rs`), so the read returns
-// what the bilinear one would, from texels that sit together in the cache.
+// heightmap is a chain whose mip n keeps every 2^n-th texel, far ones raised to
+// keep their peaks, and that every ring vertex lands on a texel of its level
+// (`height_mips.rs`), so the texels read sit together in the cache.
 fn ring_lod(cell: f32) -> i32 {
     if (flags & 2u) == 0u {
         return -1;
@@ -328,11 +405,13 @@ fn ring_height_at(xz: vec2<f32>, lod: i32) -> f32 {
 const MORPH_BAND: f32 = 0.3; // fraction of the ring's half-width
 
 // The coarser ring's surface at fine vertex `xz` (a multiple of `cell`), whose
-// own height is `fine`: coarse vertices lie every 2 cells, so a fine vertex is
-// either one of them (same height — no extra reads), the middle of a coarse
-// edge (average of its ends), or a coarse quad's center — on the quad's
-// (+x, +z) diagonal, the ring meshes' triangulation.
-fn coarse_height_at(xz: vec2<f32>, cell: f32, fine: f32, lod: i32) -> f32 {
+// own height is `fine` and heightmap mip `fine_lod`: coarse vertices lie every 2
+// cells, so a fine vertex is either one of them, the middle of a coarse edge
+// (average of its ends), or a coarse quad's center — on the quad's (+x, +z)
+// diagonal, the ring meshes' triangulation.
+fn coarse_height_at(xz: vec2<f32>, cell: f32, fine: f32, fine_lod: i32) -> f32 {
+    // The coarser ring reads the next mip, whose peaks are its own.
+    let lod = select(min(fine_lod + 1, i32(textureNumLevels(heightmap_texture)) - 1), -1, fine_lod < 0);
     let k = vec2<i32>(round(xz / cell));
     let odd = vec2<bool>((k.x & 1) != 0, (k.y & 1) != 0);
     if odd.x && odd.y {
@@ -346,7 +425,11 @@ fn coarse_height_at(xz: vec2<f32>, cell: f32, fine: f32, lod: i32) -> f32 {
         let dz = vec2<f32>(0.0, cell);
         return 0.5 * (ring_height_at(xz - dz, lod) + ring_height_at(xz + dz, lod));
     }
-    return fine;
+    // Without mips the two rings read the same height here.
+    if lod < 0 {
+        return fine;
+    }
+    return ring_height_at(xz, lod);
 }
 
 // The Simple path with its fog worked out here rather than per pixel
@@ -479,8 +562,9 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> TerrainVertex {
     out.position = position_world_to_clip(out.world_position.xyz);
 
     @if(WILDERNESS_VERTEX_FOG) {
-        let here = fog_copy();
-        let layers = height_fog_layers(here, view.world_position, out.world_position.xyz);
+        let edge = edge_share(out.world_position.xyz);
+        let here = fog_at_edge(edge, out.world_position.xyz);
+        let layers = haze_at_edge(height_fog_layers(here, view.world_position, out.world_position.xyz), edge);
         @if(WILDERNESS_POOLED_MIST) {
             let mist = pool_ray(here, mist_pool, vt_sampler, view.world_position, out.world_position.xyz);
             let cos_sun = dot(normalize(out.world_position.xyz - view.world_position), here.sun_direction);
@@ -541,7 +625,9 @@ fn specular_occlusion_from_ao(n_dot_v: f32, ao: f32, roughness: f32) -> f32 {
 
 // `baked`, when `found`, replaces the environment map's diffuse and the flat
 // ambient; the caller has already taken its sun visibility into `sun_vis`.
-fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSample) -> vec4<f32> {
+// `flash` is what the ground's grains mirror to the eye, over the sun's
+// illuminance.
+fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSample, flash: f32) -> vec4<f32> {
     let base_color = in.material.base_color;
     let metallic = in.material.metallic;
     let perceptual_roughness = in.material.perceptual_roughness;
@@ -596,6 +682,9 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
         var contrib = lighting::directional_light(i, &li, true);
         if spec_keep < 0.999 {
             contrib -= (1.0 - spec_keep) * lighting::directional_light(i, &li, false);
+        }
+        if i == 0u {
+            contrib += flash * lights.directional_lights[i].color.rgb;
         }
         direct += contrib * shadow * sun_vis;
     }
@@ -676,9 +765,13 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
     let emissive = in.material.emissive.rgb * base_color.a;
     var color = view.exposure * (direct + indirect) + emissive;
     if fog.density + fog.molecule_density + fog.aerosol_density > 0.0 {
-        let fog_now = fog_copy();
-        let layers = fog_layers(fog_now, mist_pool, vt_sampler, view.world_position, in.world_position.xyz);
-        let sunlit = fog_sunlit_share(fog_now, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, layers);
+        let edge = edge_share(in.world_position.xyz);
+        let fog_now = fog_at_edge(edge, in.world_position.xyz);
+        let layers = haze_at_edge(
+            fog_layers(fog_now, mist_pool, vt_sampler, view.world_position, in.world_position.xyz), edge,
+        );
+        var sunlit = fog_sunlit_share(fog_now, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, layers);
+        sunlit = mix(sunlit, 1.0, edge);
         color = apply_fog_layers(fog_now, layers, color, view.world_position, in.world_position.xyz, view.exposure, sunlit);
     }
     return vec4<f32>(color, base_color.a);
@@ -715,8 +808,9 @@ fn baked_region_sample(i: u32, xz: vec2<f32>, n: vec3<f32>) -> vec4<f32> {
     let color = textureSampleLevel(baked_light_atlas, vt_sampler, region.color.xy + inner, 0.0);
     let direction = textureSampleLevel(baked_light_atlas, vt_sampler, region.direction.xy + inner, 0.0);
     // Mirrors `level_material.wesl`: `(0.5·n·d + 0.5) / w` is 1 at the
-    // baked normal and follows the shading normal elsewhere.
-    let d = normalize(direction.xyz * 2.0 - 1.0);
+    // baked normal and follows the shading normal elsewhere, the less the
+    // shorter `d` is: its length is how far the light comes from one way.
+    let d = direction.xyz * 2.0 - 1.0;
     let scale = (0.5 * dot(n, d) + 0.5) / max(direction.w, 0.05);
     return vec4<f32>(color.rgb * scale, color.a);
 }
@@ -726,22 +820,26 @@ fn baked_region_contains(i: u32, xz: vec2<f32>) -> bool {
     return all(xz >= world.xy) && all(xz <= world.zw);
 }
 
-// The last region covering `xz` wins, faded in from its edge over
-// `patch_fade` against whatever lies beneath.
+// The last region covering `xz` wins, faded in from its edge over `patch_fade`
+// against whatever lies beneath. From the last back, so where that is one
+// region, only it is read.
 fn baked_light_at(xz: vec2<f32>, n: vec3<f32>) -> BakedSample {
     let count = dev.baked.count;
     if count == 0u || !baked_region_contains(0u, xz) {
         return no_baked_light();
     }
-    var result = baked_region_sample(0u, xz, n);
-    for (var i = 1u; i < count; i++) {
+    var result = vec4<f32>(0.0);
+    var left = 1.0;
+    for (var k = count; k > 0u && left > 0.0; k--) {
+        let i = k - 1u;
         if !baked_region_contains(i, xz) {
             continue;
         }
         let world = dev.baked.regions[i].world;
         let edge = min(min(xz.x - world.x, world.z - xz.x), min(xz.y - world.y, world.w - xz.y));
-        let weight = smoothstep(0.0, dev.baked.patch_fade, edge);
-        result = mix(result, baked_region_sample(i, xz, n), weight);
+        let weight = select(smoothstep(0.0, dev.baked.patch_fade, edge), 1.0, i == 0u);
+        result += baked_region_sample(i, xz, n) * (left * weight);
+        left *= 1.0 - weight;
     }
     return BakedSample(result.rgb * dev.baked.exposure, result.a, true);
 }
@@ -900,15 +998,16 @@ struct Leader {
     strength: f32,
 }
 
-// How far ahead a leader's detail shows whole, and what's left of it at a tie: a
-// layer's edge follows the ground's own shapes, and hides itself better than a
-// projection's.
-const LEAD_DEPTH: f32 = 0.05;
-const LAYER_TIE: f32 = 0.7;
+// How far ahead a leader's detail shows whole, and what's left of it at a tie.
+// Two layers can be as unlike as snow and rock, so theirs fades over a wider
+// band, or the cut between them is a drawn line.
+const LAYER_DEPTH: f32 = 0.15;
+const LAYER_TIE: f32 = 0.35;
+const AXIS_DEPTH: f32 = 0.05;
 const AXIS_TIE: f32 = 0.25;
 
-fn lead_strength(first: f32, second: f32, tie: f32) -> f32 {
-    return mix(tie, 1.0, saturate((first - second) / LEAD_DEPTH));
+fn lead_strength(first: f32, second: f32, depth: f32, tie: f32) -> f32 {
+    return mix(tie, 1.0, saturate((first - second) / depth));
 }
 
 // The projection a surface with unit normal `n` faces most.
@@ -917,7 +1016,7 @@ fn leading_axis(n: vec3<f32>) -> Leader {
     let side = max(a.x, a.z);
     let up = a.y >= side;
     let next = select(max(a.y, min(a.x, a.z)), side, up);
-    return Leader(select(select(2u, 0u, a.x > a.z), 1u, up), lead_strength(max(a.y, side), next, AXIS_TIE));
+    return Leader(select(select(2u, 0u, a.x > a.z), 1u, up), lead_strength(max(a.y, side), next, AXIS_DEPTH, AXIS_TIE));
 }
 
 // Ground whose triangles' normals have at least this y, 26 degrees, faces up.
@@ -936,10 +1035,6 @@ fn level_uv(xz: vec2<f32>, level: u32) -> vec2<f32> {
     return select(uv, clamp(uv, vec2(0.0), vec2(1.0)), whole);
 }
 
-fn clipmap_normal(xz: vec2<f32>, level: u32) -> vec3<f32> {
-    return oct_decode(textureSampleLevel(vt_normal_texture, vt_sampler, level_uv(xz, level), level, 0.0).rg);
-}
-
 // The layer that shows most at `xz`, from one filtered read of the weights.
 fn leading_layer(xz: vec2<f32>, level: u32) -> Leader {
     let w = textureSampleLevel(vt_normal_texture, vt_sampler, level_uv(xz, level), level + dev.vt.count, 0.0);
@@ -948,7 +1043,7 @@ fn leading_layer(xz: vec2<f32>, level: u32) -> Leader {
     let top = max(more.x, more.y);
     let next = max(min(more.x, more.y), max(less.x, less.y));
     let id = select(select(3u, 2u, w.z == top), select(1u, 0u, w.x == top), more.x == top);
-    return Leader(id, lead_strength(1.0, next / max(top, 1e-4), LAYER_TIE));
+    return Leader(id, lead_strength(1.0, next / max(top, 1e-4), LAYER_DEPTH, LAYER_TIE));
 }
 
 // --- Hex tiling (near field) ---
@@ -1002,11 +1097,13 @@ struct DetailSample {
 
 // One material's detail, projected by `pw`. `p` and its derivatives are world
 // position over the detail tiling. `hex` hides the tile's repeats for up to
-// three times the samples.
+// three times the samples, their cells chosen at `cell`: `p` before any relief
+// moved it, so relief can't carry a pixel into another cell's texture.
 fn detail_sample(
     layer: u32,
     pw: vec3<f32>,
     p: vec3<f32>,
+    cell: vec3<f32>,
     dp_dx: vec3<f32>,
     dp_dy: vec3<f32>,
     base_normal: vec3<f32>,
@@ -1025,7 +1122,7 @@ fn detail_sample(
         var hexes: HexTaps;
         hexes.taps[0] = vec3<f32>(0.0, 0.0, 1.0);
         if hex {
-            hexes = hex_taps(uv);
+            hexes = hex_taps(onto_axis(cell, k));
         }
         for (var t = 0u; t < 3u; t++) {
             let w = hexes.taps[t].z * pw[k];
@@ -1063,17 +1160,25 @@ fn detail_luma(layer: u32, pw: vec3<f32>, p: vec3<f32>, lod: f32) -> f32 {
 
 // --- Cliffs ---
 // The clipmap is drawn from above, so its texels stretch down a face by
-// 1/cos(slope) and even its finest level blurs there. On steep ground the
-// layers are read again at the clipmap's own tiling and hex offsets, projected
-// from the side, once at the pixel's footprint and once at the clipmap texel's.
-// The first over the second is the detail the clipmap lost: 1 where it lost
-// none, so the clipmap's colour, tints and light stand and nothing shows a seam.
+// 1/cos(slope): even its finest level blurs there, and where two materials meet
+// it draws the boundary as streaks. On steep ground the layers are read again at
+// the clipmap's own tiling and hex offsets, projected from the side, once at the
+// pixel's footprint and once at the clipmap texel's. Both the colour and the
+// layers' height blend are worked out again from the first; the second, which is
+// what the clipmap saw, says what to take out of its scores and how much of its
+// colour isn't the layers' own.
 
 // The normal's y where that starts and where it's whole: 37 and 53 degrees.
 const CLIFF_START: f32 = 0.8;
 const CLIFF_FULL: f32 = 0.6;
-const CLIFF_MAX_GAIN: f32 = 3.0;
-const CLIFF_MIN_SHARE: f32 = 0.05;
+// Layers scoring further below the winner than their texture could make up
+// aren't sampled.
+const CLIFF_REACH: f32 = 0.45;
+// How crisply the materials meet, in height.
+const CLIFF_BLEND_DEPTH: f32 = 0.1;
+// Limits on the clipmap's brightness over its layers', which are its tints:
+// further apart than this it's a boundary the two place differently.
+const CLIFF_MAX_TINT: f32 = 1.4;
 
 fn cliff_weight(normal_y: f32) -> f32 {
     return 1.0 - smoothstep(CLIFF_FULL, CLIFF_START, normal_y);
@@ -1085,17 +1190,18 @@ fn texel_steps(n: vec3<f32>, texel: f32) -> array<vec3<f32>, 2> {
     return array<vec3<f32>, 2>(vec3(1.0, -fall.x, 0.0) * texel, vec3(0.0, -fall.y, 1.0) * texel);
 }
 
-fn cliff_gain(sharp: f32, blurred: f32) -> f32 {
-    return clamp(sharp / max(blurred, 1e-4), 1.0 / CLIFF_MAX_GAIN, CLIFF_MAX_GAIN);
-}
-
 struct CliffSample {
-    // What to multiply the clipmap's colour by.
-    gain: f32,
+    albedo: vec3<f32>,
     normal: vec3<f32>,
+    // The clipmap's scores, with each layer's own height in place of the blur.
+    lead: vec4<f32>,
+    // The clipmap's brightness over the layers it was drawn from.
+    tint: f32,
 }
 
 fn cliff_sample(
+    clip_albedo: vec3<f32>,
+    lead: vec4<f32>,
     shares: vec4<f32>,
     pw: vec3<f32>,
     p: vec3<f32>,
@@ -1105,14 +1211,17 @@ fn cliff_sample(
     texel: f32,
 ) -> CliffSample {
     let steps = texel_steps(geo, texel);
-    var sharp = 0.0;
-    var blurred = 0.0;
-    var normal = vec3<f32>(0.0);
+    var colors = array<vec3<f32>, 4>();
+    var normals = array<vec3<f32>, 4>();
+    var scores = vec4<f32>(-1e9);
+    var clip_luma = 0.0;
     for (var i = 0u; i < 4u; i++) {
-        if i >= detail.layer_count || shares[i] <= CLIFF_MIN_SHARE {
+        if i >= detail.layer_count || lead[i] <= -CLIFF_REACH {
             continue;
         }
         let scale = 1.0 / detail.layer_macro[i];
+        var near = vec4<f32>(0.0);
+        var far = vec4<f32>(0.0);
         for (var k = 0u; k < 3u; k++) {
             if pw[k] <= 0.0 {
                 continue;
@@ -1122,21 +1231,174 @@ fn cliff_sample(
             let uv = to_uv * p;
             let hexes = hex_taps(uv);
             for (var t = 0u; t < 3u; t++) {
-                let w = hexes.taps[t].z * pw[k] * shares[i];
+                let w = hexes.taps[t].z * pw[k];
                 if w <= 0.0 {
                     continue;
                 }
                 let at = uv + hexes.taps[t].xy;
-                let near = textureSampleGrad(detail_albedo_array, detail_albedo_sampler, at, i, to_uv * dp_dx, to_uv * dp_dy).rgb;
-                let far = textureSampleGrad(detail_albedo_array, detail_albedo_sampler, at, i, to_uv * steps[0], to_uv * steps[1]).rgb;
-                sharp += dot(near, LUMA) * w;
-                blurred += dot(far, LUMA) * w;
+                near += textureSampleGrad(detail_albedo_array, detail_albedo_sampler, at, i, to_uv * dp_dx, to_uv * dp_dy) * w;
+                far += textureSampleGrad(detail_albedo_array, detail_albedo_sampler, at, i, to_uv * steps[0], to_uv * steps[1]) * w;
                 let tn = textureSampleGrad(detail_normal_array, detail_albedo_sampler, at, i, to_uv * dp_dx, to_uv * dp_dy).xyz * 2.0 - 1.0;
-                normal += whiteout(vec3<f32>(tn.xy * detail.layer_normal[i], tn.z), geo, b) * w;
+                normals[i] += whiteout(vec3<f32>(tn.xy * detail.layer_normal[i], tn.z), geo, b) * w;
             }
         }
+        colors[i] = near.rgb;
+        scores[i] = lead[i] + (near.a - far.a) * detail.layer_height_blend[i] * NEAR_HEIGHT_GAIN;
+        clip_luma += dot(far.rgb, LUMA) * shares[i];
     }
-    return CliffSample(cliff_gain(sharp, blurred), normalize(normal));
+    let top = max(max(scores.x, scores.y), max(scores.z, scores.w));
+    let blend = max(scores - (top - CLIFF_BLEND_DEPTH), vec4<f32>(0.0));
+    var albedo = vec3<f32>(0.0);
+    var normal = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        albedo += colors[i] * blend[i];
+        normal += normals[i] * blend[i];
+    }
+    let tint = clamp(dot(clip_albedo, LUMA) / max(clip_luma, 1e-4), 1.0 / CLIFF_MAX_TINT, CLIFF_MAX_TINT);
+    return CliffSample(
+        albedo / dot(blend, vec4<f32>(1.0)) * tint,
+        normalize(normal),
+        max(scores - top, vec4<f32>(-SHARE_DEPTH)),
+        tint,
+    );
+}
+
+// --- Relief ---
+// Close to the viewer a layer's height (albedo alpha) is cut into the ground:
+// the view ray goes on past the surface until it meets the relief, and the
+// materials are read where it does. The mesh stays as it was, so an outline
+// against the sky doesn't change and nothing collides with the relief.
+
+// Metres over which it fades out.
+const RELIEF_START: f32 = 30.0;
+const RELIEF_END: f32 = 90.0;
+// Along the ray looking straight in and along the face, and halvings of the step
+// it meets the relief in.
+const RELIEF_STEPS: f32 = 12.0;
+const RELIEF_GRAZING_STEPS: f32 = 28.0;
+const RELIEF_HALVINGS: u32 = 4u;
+const RELIEF_SHADOW_STEPS: u32 = 6u;
+// The ray is taken as no nearer grazing than this, or it slides along the face
+// for metres and tears the texture.
+const RELIEF_MIN_COS: f32 = 0.3;
+
+struct Relief {
+    // World metres to move the materials' reads by.
+    offset: vec3<f32>,
+    // The sun reaching the bottom of it, past the rest of the relief.
+    sun: f32,
+}
+
+// `depth` metres of layer `layer`'s near tiling, seen along unit `ray` at `p` on
+// ground of normal `n` and lit from `to_sun`. `footprint` is the pixel's, metres.
+fn relief_at(layer: u32, depth: f32, p: vec3<f32>, n: vec3<f32>, ray: vec3<f32>, to_sun: vec3<f32>, footprint: f32) -> Relief {
+    let axis = leading_axis(n).index;
+    let scale = 1.0 / detail.layer_tiling[layer];
+    // The heaviest of the detail's own taps.
+    let hexes = hex_taps(onto_axis(p, axis) * scale);
+    var cell = hexes.taps[0];
+    if hexes.taps[1].z > cell.z { cell = hexes.taps[1]; }
+    if hexes.taps[2].z > cell.z { cell = hexes.taps[2]; }
+
+    // Metres along the ray to the relief's floor.
+    let facing = -dot(ray, n);
+    let cut = depth * smoothstep(0.05, RELIEF_MIN_COS, facing);
+    let reach = cut / max(facing, RELIEF_MIN_COS);
+    let base = onto_axis(p, axis) * scale + cell.xy;
+    let along = onto_axis(ray, axis) * scale * reach;
+    let steps = ceil(mix(RELIEF_GRAZING_STEPS, RELIEF_STEPS, saturate(facing)));
+    // Read no finer than two steps: one over a crack or a rib it never saw lands
+    // in rows of ridges, and a wall steeper than the ray smears into hairs.
+    let read = max(footprint * scale, 2.0 * length(along) / steps);
+    let lod = max(log2(read * f32(textureDimensions(detail_albedo_array).x)), 0.0);
+    var over_it = 0.0;
+    var hit = 1.0;
+    for (var i = 1.0; i <= steps; i += 1.0) {
+        let t = i / steps;
+        if 1.0 - textureSampleLevel(detail_albedo_array, detail_albedo_sampler, base + along * t, layer, lod).a <= t {
+            hit = t;
+            break;
+        }
+        over_it = t;
+    }
+    for (var i = 0u; i < RELIEF_HALVINGS; i++) {
+        let t = 0.5 * (over_it + hit);
+        if 1.0 - textureSampleLevel(detail_albedo_array, detail_albedo_sampler, base + along * t, layer, lod).a <= t {
+            hit = t;
+        } else {
+            over_it = t;
+        }
+    }
+
+    // Up from there to the sun, darkest where the relief stands highest over
+    // the ray.
+    var sun = 1.0;
+    let rise = dot(to_sun, n);
+    if rise > 0.02 {
+        let out = onto_axis(to_sun, axis) * scale * cut * hit / max(rise, RELIEF_MIN_COS);
+        let foot = base + along * hit;
+        var over = 0.0;
+        for (var i = 1u; i <= RELIEF_SHADOW_STEPS; i++) {
+            let t = (f32(i) - 0.5) / f32(RELIEF_SHADOW_STEPS);
+            let ground = 1.0 - textureSampleLevel(detail_albedo_array, detail_albedo_sampler, foot + out * t, layer, lod).a;
+            over = max(over, hit * (1.0 - t) - ground);
+        }
+        sun = 1.0 - smoothstep(0.02, 0.16, over);
+    }
+    return Relief(ray * reach * hit, sun);
+}
+
+// --- Sparkle ---
+// Snow's grains are flat crystals: each mirrors the sun to one place, so a few
+// of the many in view flash, and others as the eye moves. The ground is laid out
+// in cells about a pixel across, each with one crystal at a random tilt. Two
+// sizes of cell a factor of two apart are faded between, so that walking up to
+// the snow doesn't change them all at once.
+
+// Smallest cell, metres.
+const GRAIN_SIZE: f32 = 0.003;
+// How far crystals lying in the surface tilt off its normal, as a slope, and how
+// near the mirror angle one has to be to flash, as a cosine: about 3 degrees. The
+// rest stand at any angle and flash over a wider one, or there'd be next to no
+// sparkle looking away from the sun.
+const GRAIN_TILT: f32 = 0.35;
+const GRAIN_FLASH: f32 = 0.9986;
+const GRAINS_STANDING: f32 = 0.35;
+const STANDING_FLASH: f32 = 0.9945;
+// Metres over which the sparkle fades out: past it, many crystals share a cell
+// and their light is the snow's own.
+const SPARKLE_START: f32 = 15.0;
+const SPARKLE_END: f32 = 70.0;
+// A flash's light, as shares of the sun's illuminance.
+const SPARKLE_LIGHT: f32 = 1.6;
+
+fn grain_flash(xz: vec2<f32>, size: f32, n: vec3<f32>, half_way: vec3<f32>, pixel: f32) -> f32 {
+    let at = xz / size;
+    let corner = floor(at);
+    let where_in = hex_hash(corner);
+    let tilt = hex_hash(corner + vec2<f32>(4099.0, 1031.0));
+    let angle = 6.2831853 * tilt.x;
+    let standing = tilt.y < GRAINS_STANDING;
+    // Even over the hemisphere, or bunched about the normal.
+    let up = max(tilt.y / GRAINS_STANDING, 0.01);
+    let lie = (tilt.y - GRAINS_STANDING) / (1.0 - GRAINS_STANDING);
+    let slope = select(GRAIN_TILT * sqrt(max(lie, 0.0) / (1.001 - lie)), sqrt(1.0 - up * up) / up, standing);
+    let facet = normalize(n + vec3<f32>(cos(angle), 0.0, sin(angle)) * slope);
+    let flash = smoothstep(select(GRAIN_FLASH, STANDING_FLASH, standing), 1.0, dot(facet, half_way));
+    // A dot of about a pixel, kept inside its cell.
+    let radius = clamp(0.7 * pixel / size, 0.15, 0.45);
+    let centre = mix(vec2<f32>(radius), vec2<f32>(1.0 - radius), where_in);
+    return flash * (1.0 - smoothstep(0.4 * radius, radius, distance(at - corner, centre)));
+}
+
+// The sun's light flashed to the eye, over its illuminance.
+fn sparkle(p: vec3<f32>, n: vec3<f32>, to_eye: vec3<f32>, to_sun: vec3<f32>, footprint: f32) -> f32 {
+    let half_way = normalize(to_eye + to_sun);
+    let level = max(log2(1.6 * footprint / GRAIN_SIZE), 0.0);
+    let size = GRAIN_SIZE * exp2(floor(level));
+    let fine = grain_flash(p.xz, size, n, half_way, footprint);
+    let coarse = grain_flash(p.xz, 2.0 * size, n, half_way, footprint);
+    return SPARKLE_LIGHT * mix(fine, coarse, fract(level));
 }
 
 // The ground's sun shadow, from the field that shadows meshes, tested at the
@@ -1167,6 +1429,9 @@ fn ground_sun_visibility(uv: vec2<f32>, beyond: f32) -> f32 {
 // pale stone in dark soil is many times the mean, and a tighter limit cuts it to
 // one flat colour.
 const SIMPLE_MAX_GAIN: f32 = 12.0;
+// The brightness it stops at on steep ground, but for what is brighter yet: old
+// snow's.
+const SIMPLE_BRIGHTEST: f32 = 0.6;
 
 // `TerrainShading::Simple`'s light off the ground at `world`, before exposure:
 // lit as the Low tier's level meshes are, by the baked light (or the ambient)
@@ -1190,9 +1455,13 @@ fn simple_ground(vt: VtSample, world: vec3<f32>) -> vec3<f32> {
     // nothing and only says where the smooth normal is worth a read: the
     // projection would change at triangles' edges by it.
     var axis = Leader(1u, 1.0);
+    // The clipmap's own brightness unlit, which the same read holds.
+    var own = 0.0;
     let face = cross(dx, dy);
     if abs(face.y) < SIDE_CHECK * length(face) {
-        axis = leading_axis(clipmap_normal(world.xz, vt.id_level));
+        let ground = textureSampleLevel(vt_normal_texture, vt_sampler, level_uv(world.xz, vt.id_level), vt.id_level, 0.0);
+        axis = leading_axis(oct_decode(ground.rg));
+        own = ground.a;
     }
     let at = onto_axis(world, axis.index);
     let at_dx = onto_axis(dx, axis.index);
@@ -1203,6 +1472,11 @@ fn simple_ground(vt: VtSample, world: vec3<f32>) -> vec3<f32> {
     let lod = f32(textureNumLevels(detail_albedo_array) - 1u);
     let mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, at * scale, layer.index, lod).rgb;
     var grain = min(near / max(mean, vec3<f32>(1e-4)), vec3<f32>(SIMPLE_MAX_GAIN));
+    // Snow on a ledge is many times its cliff's mean: over snow the clipmap has
+    // already drawn, it would come out brighter than any snow.
+    let brighter = dot(near, LUMA) / max(dot(mean, LUMA), 1e-4);
+    let room = max(max(dot(near, LUMA), SIMPLE_BRIGHTEST) / max(own, 1e-3), 1.0);
+    grain *= min(room / max(brighter, 1e-4), 1.0);
     // The micro tiling's brightness alone: its hue is the near tiling's again.
     let micro_fade = (1.0 - smoothstep(detail.micro_near, detail.micro_far, distance(view.world_position, world)))
         * detail.micro_strength;
@@ -1313,7 +1587,7 @@ fn fragment(
         var out: FragmentOutput;
         @if(!PREPASS_PIPELINE) {
         // Sun visibility 1.0: there's no valid bake to shadow with.
-        out.color = terrain_apply_lighting(clay_pbr, 1.0, no_baked_light());
+        out.color = terrain_apply_lighting(clay_pbr, 1.0, no_baked_light(), 0.0);
         out.color = main_pass_post_lighting_processing(clay_pbr, out.color);
         }
         return out;
@@ -1325,6 +1599,8 @@ fn fragment(
     // Baked light needs the shading normal, so it's sampled after the detail
     // overlay below; until then the shadow field's sun visibility stands.
     var sun_vis = 1.0;
+    var relief_sun = 1.0;
+    var grains = 0.0;
     @if(!WILDERNESS_SIMPLE) {
         sun_vis = ground_sun_visibility(uv, vt.albedo.a);
     }
@@ -1332,9 +1608,13 @@ fn fragment(
     @if(WILDERNESS_SIMPLE && !PREPASS_PIPELINE) {
         var simple_color = simple_ground(vt, in.world_position.xyz) * view.exposure;
         if fog.density + fog.molecule_density + fog.aerosol_density > 0.0 {
-            let simple_fog = fog_copy();
-            let simple_layers = fog_layers(simple_fog, mist_pool, vt_sampler, view.world_position, in.world_position.xyz);
-            let simple_sunlit = fog_sunlit_share(simple_fog, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, simple_layers);
+            let simple_edge = edge_share(in.world_position.xyz);
+            let simple_fog = fog_at_edge(simple_edge, in.world_position.xyz);
+            let simple_layers = haze_at_edge(
+                fog_layers(simple_fog, mist_pool, vt_sampler, view.world_position, in.world_position.xyz), simple_edge,
+            );
+            var simple_sunlit = fog_sunlit_share(simple_fog, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, simple_layers);
+            simple_sunlit = mix(simple_sunlit, 1.0, simple_edge);
             simple_color = apply_fog_layers(simple_fog, simple_layers, simple_color, view.world_position, in.world_position.xyz, view.exposure, simple_sunlit);
         }
         return simple_output(simple_color);
@@ -1378,11 +1658,39 @@ fn fragment(
     // What the near field's relief is laid over: the bare ground, or a cliff's.
     var relief = geo;
     let steep = cliff_weight(geo.y);
+    var cliff_tint = 1.0;
     if maybe_cliff && steep > 0.001 {
-        let cliff = cliff_sample(shares, pw, in.world_position.xyz, world_dx, world_dy, geo, vt.texel);
-        macro_albedo *= mix(1.0, cliff.gain, steep);
+        let cliff = cliff_sample(
+            vt.albedo.rgb, lead, shares, pw, in.world_position.xyz, world_dx, world_dy, geo, vt.texel,
+        );
+        macro_albedo = mix(macro_albedo, cliff.albedo, steep);
         macro_normal = normalize(mix(base_normal, cliff.normal, steep));
         relief = normalize(mix(geo, cliff.normal, steep));
+        lead = mix(lead, cliff.lead, steep);
+        cliff_tint = cliff.tint;
+    }
+
+    // Where the materials are read: the surface, or the bottom of its relief.
+    var ground = in.world_position.xyz;
+    let to_eye = (view.world_position - in.world_position.xyz) / max(cam_dist, 1e-3);
+    let relief_fade = 1.0 - smoothstep(RELIEF_START, RELIEF_END, cam_dist);
+    if layered_near && relief_fade > 0.001 && any(detail.layer_relief > vec4<f32>(0.0)) {
+        var leader = 0u;
+        for (var i = 1u; i < detail.layer_count; i++) {
+            if lead[i] > lead[leader] { leader = i; }
+        }
+        // Shallower toward a layer with less, so a boundary has no step.
+        let near_lead = max(lead + SHARE_DEPTH * 0.5, vec4<f32>(0.0));
+        let depth = relief_fade * dot(near_lead, detail.layer_relief) / dot(near_lead, vec4<f32>(1.0));
+        if depth > 0.004 {
+            var to_sun = geo;
+            if lights.n_directional_lights > 0u {
+                to_sun = lights.directional_lights[0].direction_to_light;
+            }
+            let cut = relief_at(leader, depth, ground, geo, -to_eye, to_sun, max(length(world_dx), length(world_dy)));
+            ground += cut.offset;
+            relief_sun = mix(1.0, cut.sun, relief_fade);
+        }
     }
 
     var world_normal = macro_normal;
@@ -1404,7 +1712,8 @@ fn fragment(
         let scale = 1.0 / detail.layer_tiling[id0];
         let da_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
         let d = detail_sample(
-            id0, projection_weights(base_normal), in.world_position.xyz * scale, world_dx * scale, world_dy * scale,
+            id0, projection_weights(base_normal), in.world_position.xyz * scale, in.world_position.xyz * scale,
+            world_dx * scale, world_dy * scale,
             base_normal, strength, false,
         );
         let da_avg = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, vec2(0.5), id0, da_lod).rgb;
@@ -1435,7 +1744,7 @@ fn fragment(
             }
             let scale = 1.0 / detail.layer_tiling[i];
             samples[i] = detail_sample(
-                i, pw, in.world_position.xyz * scale, world_dx * scale, world_dy * scale, relief,
+                i, pw, ground * scale, in.world_position.xyz * scale, world_dx * scale, world_dy * scale, relief,
                 detail.layer_normal[i] * detail.normal_strength, true,
             );
             let mean = textureSampleLevel(detail_albedo_array, detail_albedo_sampler, vec2(0.5), i, mean_lod);
@@ -1446,13 +1755,13 @@ fn fragment(
             if detail.layer_micro[i] > 0.0 && micro_fade > 0.001 {
                 let micro_scale = 1.0 / detail.layer_micro[i];
                 let micro = detail_sample(
-                    i, pw, in.world_position.xyz * micro_scale, world_dx * micro_scale, world_dy * micro_scale,
+                    i, pw, ground * micro_scale, ground * micro_scale, world_dx * micro_scale, world_dy * micro_scale,
                     normalize(samples[i].normal), detail.layer_normal[i] * detail.normal_strength * micro_fade, false,
                 );
                 samples[i].normal = micro.normal;
                 let texels = f32(textureDimensions(detail_albedo_array).x);
                 let coarse = max(GRAIN_TEXELS * detail.layer_tiling[i] / texels, footprint_m);
-                let blurred = detail_luma(i, pw, in.world_position.xyz * micro_scale, log2(coarse * micro_scale * texels));
+                let blurred = detail_luma(i, pw, ground * micro_scale, log2(coarse * micro_scale * texels));
                 let grain = clamp(dot(micro.albedo, LUMA) / max(blurred, 1e-4), 1.0 / GRAIN_MAX_GAIN, GRAIN_MAX_GAIN);
                 samples[i].albedo *= mix(1.0, grain, micro_fade);
                 // Blend on the fine relief too: a large tiling's height changes
@@ -1481,17 +1790,21 @@ fn fragment(
             near_normal += samples[i].normal * b;
             near_rough += samples[i].orm.g * detail.layer_roughness[i] * b;
             near_ao += samples[i].orm.r * b;
+            grains += detail.layer_sparkle[i] * b;
             total += b;
         }
         let inv = 1.0 / max(total, 1e-4);
         // The clipmap's colour over the plain mix of the same layers' means is
         // what it adds at macro scale: mask tints, broad tiling variation. Carried
         // as brightness only, so it can't shift hue.
-        let macro_ratio = clamp(dot(macro_albedo, LUMA) / max(dot(macro_mean, LUMA), 1e-4), 0.3, 3.0);
+        // On a cliff the clipmap's smears would come along with it, so only the tints.
+        let clip_ratio = clamp(dot(vt.albedo.rgb, LUMA) / max(dot(macro_mean, LUMA), 1e-4), 0.3, 3.0);
+        let macro_ratio = mix(clip_ratio, cliff_tint, steep);
         albedo = mix(macro_albedo, near_albedo * inv * macro_ratio, detail_fade);
         world_normal = normalize(mix(macro_normal, normalize(near_normal), detail_fade));
         rough = mix(vt.roughness, near_rough * inv, detail_fade);
         ao = mix(1.0, near_ao * inv, detail_fade);
+        grains *= inv;
     }
     in_modified.world_normal = world_normal;
 
@@ -1516,8 +1829,11 @@ fn fragment(
         baked = baked_light_at(in.world_position.xz, pbr_input.N);
     }
     if baked.found {
-        sun_vis = baked.sun_visibility;
+        // Past the heightmap a surround's own shadow is finer than the baked one.
+        let past = (flags & 128u) != 0u && (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)));
+        sun_vis = select(baked.sun_visibility, min(baked.sun_visibility, sun_vis), past);
     }
+    sun_vis *= relief_sun;
 
     @if(PREPASS_PIPELINE)
     let out = deferred_output(in_modified, pbr_input);
@@ -1533,7 +1849,14 @@ fn fragment(
     } else if dev.debug_view == 7u {
         out.color = vec4<f32>(albedo, 1.0);
     } else {
-        out.color = terrain_apply_lighting(pbr_input, sun_vis, baked);
+        var flash = 0.0;
+        let sparkle_fade = 1.0 - smoothstep(SPARKLE_START, SPARKLE_END, cam_dist);
+        if grains * sparkle_fade > 0.001 && sun_vis > 0.001 && lights.n_directional_lights > 0u {
+            flash = grains * sparkle_fade * sparkle(
+                in.world_position.xyz, world_normal, to_eye, lights.directional_lights[0].direction_to_light, footprint,
+            );
+        }
+        out.color = terrain_apply_lighting(pbr_input, sun_vis, baked, flash);
         out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     }
 
