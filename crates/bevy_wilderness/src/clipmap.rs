@@ -85,9 +85,9 @@ pub struct TerrainLayer {
     pub normal_strength: f32,
     /// Multiplier on the layer's ORM roughness channel.
     pub roughness: f32,
-    /// Metres its height map cuts into the ground close to the viewer, as
-    /// parallax with its own sun shadow; 0 leaves it flat. Per-pixel, so only
-    /// under [`TerrainShading::Full`](crate::TerrainShading::Full).
+    /// Metres its height map spans close to the viewer, its mean on the ground's
+    /// surface, as parallax with its own sun shadow; 0 leaves it flat. Per-pixel,
+    /// so only under [`TerrainShading::Full`](crate::TerrainShading::Full).
     pub relief: f32,
     /// How strongly its grains glint in the sun, as snow's do: 1 is bright, dry
     /// snow, 0 none. Only under `Full`, as `relief`.

@@ -1264,10 +1264,12 @@ fn cliff_sample(
 }
 
 // --- Relief ---
-// Close to the viewer a layer's height (albedo alpha) is cut into the ground:
-// the view ray goes on past the surface until it meets the relief, and the
-// materials are read where it does. The mesh stays as it was, so an outline
-// against the sky doesn't change and nothing collides with the relief.
+// Close to the viewer a layer's height (albedo alpha) shapes the ground: the
+// view ray is followed until it meets the relief, and the materials are read
+// where it does. The layer's mean height lies on the mesh, or in stereo the
+// whole material hangs behind the surface as if under glass. The mesh stays as
+// it was, so an outline against the sky doesn't change and nothing collides with
+// the relief.
 
 // Metres over which it fades out.
 const RELIEF_START: f32 = 30.0;
@@ -1283,7 +1285,8 @@ const RELIEF_SHADOW_STEPS: u32 = 6u;
 const RELIEF_MIN_COS: f32 = 0.3;
 
 struct Relief {
-    // World metres to move the materials' reads by.
+    // World metres to move the materials' reads by: toward the eye where the
+    // relief stands above the mesh.
     offset: vec3<f32>,
     // The sun reaching the bottom of it, past the rest of the relief.
     sun: f32,
@@ -1300,12 +1303,15 @@ fn relief_at(layer: u32, depth: f32, p: vec3<f32>, n: vec3<f32>, ray: vec3<f32>,
     if hexes.taps[1].z > cell.z { cell = hexes.taps[1]; }
     if hexes.taps[2].z > cell.z { cell = hexes.taps[2]; }
 
-    // Metres along the ray to the relief's floor.
+    // Metres along the ray from the relief's top to its floor, and the share of
+    // them before the mesh.
     let facing = -dot(ray, n);
     let cut = depth * smoothstep(0.05, RELIEF_MIN_COS, facing);
     let reach = cut / max(facing, RELIEF_MIN_COS);
-    let base = onto_axis(p, axis) * scale + cell.xy;
+    let mean_lod = f32(textureNumLevels(detail_albedo_array) - 1u);
+    let above = 1.0 - textureSampleLevel(detail_albedo_array, detail_albedo_sampler, vec2(0.5), layer, mean_lod).a;
     let along = onto_axis(ray, axis) * scale * reach;
+    let base = onto_axis(p, axis) * scale + cell.xy - along * above;
     let steps = ceil(mix(RELIEF_GRAZING_STEPS, RELIEF_STEPS, saturate(facing)));
     // Read no finer than two steps: one over a crack or a rib it never saw lands
     // in rows of ridges, and a wall steeper than the ray smears into hairs.
@@ -1345,7 +1351,7 @@ fn relief_at(layer: u32, depth: f32, p: vec3<f32>, n: vec3<f32>, ray: vec3<f32>,
         }
         sun = 1.0 - smoothstep(0.02, 0.16, over);
     }
-    return Relief(ray * reach * hit, sun);
+    return Relief(ray * reach * (hit - above), sun);
 }
 
 // --- Sparkle ---
@@ -1670,7 +1676,7 @@ fn fragment(
         cliff_tint = cliff.tint;
     }
 
-    // Where the materials are read: the surface, or the bottom of its relief.
+    // Where the materials are read: the surface, or its relief.
     var ground = in.world_position.xyz;
     let to_eye = (view.world_position - in.world_position.xyz) / max(cam_dist, 1e-3);
     let relief_fade = 1.0 - smoothstep(RELIEF_START, RELIEF_END, cam_dist);

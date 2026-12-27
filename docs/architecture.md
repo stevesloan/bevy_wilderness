@@ -429,10 +429,10 @@ There are **no realtime shadow passes in normal rendering** — terrain is
      `micro_near/far`; the blend edge widens past it. The clipmap's
      colour over the plain mix of the same layers' means carries its macro
      variation (tints, broad tiling) onto the near colour, as brightness.
-     A layer with `relief` is read where the pixel's ray lands in its height, that
-     many metres deep, and shaded by its own height toward the sun (`relief_at`),
-     within 90 m; one with `sparkle` gets the flash of single crystals that mirror
-     the sun at the eye, within 70 m.
+     A layer with `relief` is read where the pixel's ray lands in its height, which
+     spans that many metres about the surface, and shaded by its own height
+     toward the sun (`relief_at`), within 90 m; one with `sparkle` gets the flash
+     of single crystals that mirror the sun at the eye, within 70 m.
    - **Single-layer detail (standalone): grain over the clipmap.** Reads the
      layers' weights with one filtered fetch, and multiplies the leading
      material's **unit-mean** brightness (`da / da_mean`) into the clipmap's
