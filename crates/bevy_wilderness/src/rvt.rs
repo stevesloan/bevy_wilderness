@@ -13,6 +13,7 @@ use bevy::{
 
 #[cfg(feature = "editing")]
 use crate::RebakeRequested;
+use crate::cloud_shadow::{CloudShadow, CloudShadowParams};
 use crate::{Clipmap, ClipmapReady, TerrainQuality};
 
 /// Render layer isolating the sun shadow-ceiling field's bake camera and quad
@@ -316,6 +317,12 @@ pub(crate) struct BakeMaterial {
     surround: Handle<Image>,
     #[uniform(18)]
     surround_params: crate::material::SurroundParams,
+    /// The clipmap's [`CloudShadow`](crate::CloudShadow), white without one.
+    #[texture(19)]
+    #[sampler(20)]
+    cloud_map: Handle<Image>,
+    #[uniform(21)]
+    clouds: CloudShadowParams,
 }
 
 impl Material for BakeMaterial {
@@ -366,12 +373,17 @@ pub(crate) fn init_rvt(
         &mut ClipmapRvt,
         &mut crate::TerrainSunShadow,
         &crate::clipmap::ClipmapSurround,
+        Option<&CloudShadow>,
     )>,
     suns: Query<&GlobalTransform, With<DirectionalLight>>,
 ) {
-    for (clipmap_entity, clipmap, mut rvt, mut sun_shadow, surround) in &mut clipmaps {
-        // The bake marches over the surround too, so it waits for it.
-        if rvt.initialized || surround.pending(clipmap) {
+    for (clipmap_entity, clipmap, mut rvt, mut sun_shadow, surround, clouds) in &mut clipmaps {
+        // The bake marches over the surround too, so it waits for it, and for the
+        // clouds.
+        if rvt.initialized
+            || surround.pending(clipmap)
+            || clouds.is_some_and(|clouds| !images.contains(&clouds.map))
+        {
             continue;
         }
         let Some(heightmap) = images.get(&clipmap.heightmap) else {
@@ -392,13 +404,16 @@ pub(crate) fn init_rvt(
             let climb = (-sun_direction.y / sun_direction.xz().length().max(1e-4)).max(0.0);
             top = top.max(surround.params.minmax.y) + climb * 0.5 * surround.world_size;
         }
-        sun_shadow.params = crate::SunShadowParams::pending(world_size, clipmap.min, top);
+        let cloud_params = CloudShadowParams::of(clouds);
+        sun_shadow.params =
+            crate::SunShadowParams::pending(world_size, clipmap.min, top, cloud_params.beyond);
         sun_shadow.params.valid = was_valid;
         rvt.initialized = true;
         // Kept in sync with the targets below.
         rvt.pending_bakes = 1;
-        // Wraps well inside the range a 16-bit float holds exactly.
-        rvt.bake_stamp = rvt.bake_stamp % 2000 + 1;
+        // Small, to leave a 16-bit float's precision to the clouds' share, which is
+        // added to it (`sun_shadow.wesl`).
+        rvt.bake_stamp = rvt.bake_stamp % 7 + 1;
         let stamp = rvt.bake_stamp as f32;
 
         let mut make_bake = || {
@@ -411,6 +426,8 @@ pub(crate) fn init_rvt(
                 stamp,
                 surround: surround.heights.clone(),
                 surround_params: surround.params,
+                cloud_map: clouds.map(|clouds| clouds.map.clone()).unwrap_or_default(),
+                clouds: cloud_params,
             })
         };
         let quad = meshes.add(Plane3d::default().mesh().size(world_size, world_size));

@@ -86,6 +86,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> Slice {
         bake.shadow.penumbra_per_metre,
         bake.shadow.valid,
         bake.shadow.top,
+        bake.shadow.clouds,
     );
     let cell = vec2<u32>(position.xy);
     let dir = shadow_volume_direction(cell, bake.size.xy);

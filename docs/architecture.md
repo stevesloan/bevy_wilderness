@@ -335,7 +335,7 @@ and 3 hex taps × 3 textures × 4 layers.
 
 | Target | Format | Size | Channels |
 | ------ | ------ | ---- | -------- |
-| sun shadow | `Rgba16Float` | `sun_shadow_size`² | r shadow ceiling · g distance to occluder · b how far the column's own ground lies below the ceiling (r biased) |
+| sun shadow | `Rgba16Float` | `sun_shadow_size`² | r shadow ceiling · g distance to occluder · b how far the column's own ground lies below the ceiling (r biased) · a bake stamp + share of the sun through the clouds |
 
 **Shadow ceiling** (`shadow_ceiling`). For each column, the height below which
 the terrain shadows it (and the occluder distance for penumbra width) — §7. A
@@ -355,7 +355,8 @@ that is read back every frame; the first non-black readback proves the pipeline
 is ready, and the real bake camera starts.
 
 **Bake check.** The sentinel is a different view, so it can't prove the bake
-camera drew. Each bake writes a stamp into the field's alpha, and a 4×4 check
+camera drew. Each bake writes a stamp into the field's alpha, a whole number with the
+clouds' share (§7) as its fraction, and a 4×4 check
 camera (`bake_check.wesl`), drawn after the bake, turns white where it reads
 the field holding that stamp. The bake camera renders until the check's
 readback is all white (at most `RVT_BAKE_MAX_FRAMES`, then a warning), logs
@@ -378,7 +379,7 @@ There are **no realtime shadow passes in normal rendering** — terrain is
   multiplies only the direct sun term, so shadowed valleys keep sky light and
   ground and players always agree. The ground takes the depth in shadow the
   field recorded for its column (channel b), not its rendered height
-  (`ground_sun_visibility_at`): distant rings sit below the true surface at
+  (`ground_sun_at`): distant rings sit below the true surface at
   peaks, under a lit column's ceiling (its own ground), and would read as
   shadowed. A lit column's depth is 0, lifted past the penumbra's midpoint into
   full sun. The bake subtracts, not the reader: half floats hold a height of
@@ -394,6 +395,13 @@ There are **no realtime shadow passes in normal rendering** — terrain is
   `bevy_wilderness::sun_shadow::sun_visibility(field, sampler, params, pos)`.
   Penumbra widens with occluder distance (the sun's 0.53° disc). Unbaked or
   out-of-bounds reads as full sun.
+- **Of clouds** (`cloud_shadow.rs`). Put `CloudShadow` on the clipmap entity: a map of
+  the share of the sun that reaches the plane `y = 0`, however the app worked it out.
+  The field's bake and the composite read it, slanted along the sun to the ground's
+  height, so the terrain and everything that calls `sun_visibility` are shaded by it in
+  the fetch they already make. Past the map and past the field, the ground takes
+  `CloudShadow::beyond`. It stands still: a new map needs `RebakeRequested`. On the CPU,
+  `CloudShadow::share_at` gives the same.
 - **Clay mode** (`editing`, below) is the one place CSM is used.
 
 ## 8. Main pass shading (`terrain.wesl::fragment`)

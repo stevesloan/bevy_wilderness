@@ -103,6 +103,7 @@ fn init_vt_pipeline(
                 texture_2d_array(TextureSampleType::Float { filterable: false }),
                 texture_2d_array(TextureSampleType::Float { filterable: false }),
                 texture_2d_array(TextureSampleType::Float { filterable: false }),
+                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
     );
@@ -337,6 +338,7 @@ fn composite_vt(
             Some(surround),
             Some(surround_sun),
             Some(surround_masks),
+            Some(clouds),
         ) = (
             images.get(sources.heightmap),
             images.get(sources.albedo_array),
@@ -348,6 +350,7 @@ fn composite_vt(
             images.get(sources.surround),
             images.get(sources.surround_sun),
             images.get(sources.surround_masks),
+            images.get(sources.clouds),
         ) else {
             return false;
         };
@@ -388,6 +391,7 @@ fn composite_vt(
                 &surround.texture_view,
                 &surround_sun.texture_view,
                 &surround_masks.texture_view,
+                &clouds.texture_view,
             )),
         );
         if let Some(light) = request.light {
@@ -559,6 +563,7 @@ mod tests {
                 surround: AssetId::default(),
                 surround_sun: AssetId::default(),
                 surround_masks: AssetId::default(),
+                clouds: AssetId::default(),
                 vt_albedo: AssetId::default(),
                 vt_normal: AssetId::default(),
                 sun_shadow: AssetId::default(),

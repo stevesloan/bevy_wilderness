@@ -35,7 +35,8 @@ This is an adaptive LOD technique that allows us to render huge worlds for cheap
   clipmap's albedo under baked light and the sun, with shadow and fog. Each is
   its own pipeline, so `Simple` doesn't pay for the full shader on a tiled GPU.
 - **Terrain sun shadow** — a baked shadow-ceiling field, height-correct for the
-  ground and for your own meshes.
+  ground and for your own meshes. Give it a map of your clouds' shade (`CloudShadow`)
+  and both are shaded by that too, at no cost per frame.
 - **Baked lighting** — hand the terrain your own baker's sky, bounce and sun
   visibility (`TerrainBakedLight`) and it replaces the realtime terms. The
   crate doesn't bake it.

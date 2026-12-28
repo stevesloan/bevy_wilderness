@@ -24,7 +24,9 @@ use bevy::{prelude::*, render::render_resource::ShaderType};
 pub struct TerrainSunShadow {
     /// The field itself: R = shadow ceiling (biased by
     /// [`SunShadowParams::height_bias`]), G = distance to the occluder casting
-    /// it, B = how far the column's own ground lies below it. Valid to bind before
+    /// it, B = how far the column's own ground lies below it, A = the bake's stamp
+    /// and the share of the sun [`CloudShadow`](crate::CloudShadow) lets through
+    /// there. Valid to bind before
     /// the bake finishes — it reads as full sun.
     pub field: Handle<Image>,
     /// Everything the shader needs besides the texture.
@@ -48,6 +50,9 @@ pub struct SunShadowParams {
     /// The terrain's highest point, which no ceiling exceeds: above it nothing
     /// is shaded.
     pub top: f32,
+    /// The share of the sun [`CloudShadow`](crate::CloudShadow) lets through
+    /// where the field doesn't say: past its edge, or before it's baked.
+    pub clouds: f32,
 }
 
 /// The sun's angular radius seen from Earth is ~0.266°, so its shadow edge
@@ -65,13 +70,14 @@ impl SunShadowParams {
             penumbra_per_metre: SUN_ANGULAR_RADIUS_TAN,
             valid: 0.0,
             top: 0.0,
+            clouds: 1.0,
         }
     }
 
     /// Geometry resolved, bake in flight. Still reads as full sun: a render
     /// target holds undefined data until something draws to it, and reading that
     /// as heights would shadow the world with noise.
-    pub(crate) fn pending(world_size: f32, min_height: f32, max_height: f32) -> Self {
+    pub(crate) fn pending(world_size: f32, min_height: f32, max_height: f32, clouds: f32) -> Self {
         Self {
             inv_world_size: 1.0 / world_size.max(1e-4),
             // Undoes the bake's `- (minmax.x - 1.0)`.
@@ -79,6 +85,7 @@ impl SunShadowParams {
             penumbra_per_metre: SUN_ANGULAR_RADIUS_TAN,
             valid: 0.0,
             top: max_height,
+            clouds,
         }
     }
 

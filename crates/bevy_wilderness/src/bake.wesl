@@ -1,6 +1,8 @@
 // Bakes the sun shadow-ceiling field: a texture indexed by world XZ, rendered by
 // a top-down orthographic camera over a flat quad covering the terrain.
 import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_wilderness::cloud_shadow::{CloudShadowParams, cloud_share};
+import bevy_wilderness::sun_shadow::CLOUDS_IN_ALPHA;
 import bevy_wilderness::surround::{Surround, heightmap_holds, surround_height};
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var heightmap_texture: texture_2d<f32>;
@@ -19,6 +21,9 @@ import bevy_wilderness::surround::{Surround, heightmap_holds, surround_height};
 // slice per layer, or a stand-in while `surround.count` is 0.
 @group(constants::MATERIAL_BIND_GROUP) @binding(17) var surround_texture: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(18) var<uniform> surround: Surround;
+@group(constants::MATERIAL_BIND_GROUP) @binding(19) var cloud_map: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(20) var cloud_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(21) var<uniform> clouds: CloudShadowParams;
 
 fn heightmap_uv(world_xz: vec2<f32>) -> vec2<f32> {
     let texture_size = vec2<f32>(textureDimensions(heightmap_texture));
@@ -152,5 +157,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // narrowest penumbra, which stripes ground the sun grazes.
     let bias = minmax.x - 1.0;
     let ground = terrain_height(in.world_position.xz);
-    return vec4<f32>(shadow.x - bias, shadow.y, shadow.x - ground, stamp);
+    // The clouds are far over any ground, so what they shade there they shade on
+    // whatever stands or flies near it.
+    let share = cloud_share(
+        cloud_map,
+        cloud_sampler,
+        CloudShadowParams(clouds.slant, clouds.inv_size, clouds.beyond),
+        vec3<f32>(in.world_position.x, ground, in.world_position.z),
+    );
+    return vec4<f32>(shadow.x - bias, shadow.y, shadow.x - ground, stamp + CLOUDS_IN_ALPHA * share);
 }

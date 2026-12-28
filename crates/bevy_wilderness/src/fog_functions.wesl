@@ -365,7 +365,7 @@ fn shadow_volume_reach(fog: HeightFog, params: SunShadowParams) -> f32 {
 // half-widths, as `sun_shadow_margin`, with a point under its column's ground
 // taken at the surface: a lit column's ground is exactly at its ceiling, the
 // penumbra's midpoint, and the lift takes it into full sun, as
-// `ground_sun_visibility_at`. Large outside the field.
+// `ground_sun_at`. Large outside the field.
 fn fog_shadow_margin(
     field: texture_2d<f32>,
     field_sampler: sampler,

@@ -24,25 +24,46 @@ struct SunShadowParams {
     valid: f32,
     // The terrain's highest point, which no ceiling exceeds.
     top: f32,
+    // The share of the sun the clouds let through where the field can't say.
+    clouds: f32,
 }
 
-// 1.0 = full sun, 0.0 = fully shadowed by terrain, soft between.
+// The field's alpha is the bake's whole-numbered stamp plus the share of the sun
+// the clouds let through (`cloud_shadow.wesl`), scaled to stay short of the next.
+const CLOUDS_IN_ALPHA: f32 = 0.75;
+
+fn clouds_in_field(alpha: f32) -> f32 {
+    return saturate(fract(alpha) / CLOUDS_IN_ALPHA);
+}
+
+// 1.0 = full sun, 0.0 = fully shadowed by terrain or cloud, soft between.
 fn sun_visibility(
     field: texture_2d<f32>,
     field_sampler: sampler,
     params: SunShadowParams,
     world_pos: vec3<f32>,
 ) -> f32 {
+    let sun = sun_at(field, field_sampler, params, world_pos);
+    return sun.x * sun.y;
+}
+
+// What the terrain leaves of the sun at `world_pos`, and what the clouds do.
+fn sun_at(
+    field: texture_2d<f32>,
+    field_sampler: sampler,
+    params: SunShadowParams,
+    world_pos: vec3<f32>,
+) -> vec2<f32> {
     if params.valid < 0.5 {
-        return 1.0;
+        return vec2<f32>(1.0, params.clouds);
     }
     let uv = world_pos.xz * params.inv_world_size + 0.5;
     // Outside the terrain nothing is baked to occlude with; the clamped edge
     // texel would otherwise smear the border ridge across the whole horizon.
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
-        return 1.0;
+        return vec2<f32>(1.0, params.clouds);
     }
-    return sun_visibility_at(field, field_sampler, params, uv, world_pos.y);
+    return sun_at_uv(field, field_sampler, params, uv, world_pos.y);
 }
 
 // `sun_visibility` at field coordinate `uv` and world height `height`, for a
@@ -55,6 +76,17 @@ fn sun_visibility_at(
     uv: vec2<f32>,
     height: f32,
 ) -> f32 {
+    let sun = sun_at_uv(field, field_sampler, params, uv, height);
+    return sun.x * sun.y;
+}
+
+fn sun_at_uv(
+    field: texture_2d<f32>,
+    field_sampler: sampler,
+    params: SunShadowParams,
+    uv: vec2<f32>,
+    height: f32,
+) -> vec2<f32> {
     let field_sample = textureSampleLevel(field, field_sampler, uv, 0.0);
     let ceiling = field_sample.r + params.height_bias;
     let occluder_distance = field_sample.g;
@@ -62,25 +94,31 @@ fn sun_visibility_at(
     // the physical size, and the `max` keeps a near-field occluder from
     // collapsing to a hard step.
     let penumbra = max(occluder_distance * params.penumbra_per_metre, MIN_PENUMBRA);
-    return smoothstep(-penumbra, penumbra, height - ceiling);
+    return vec2<f32>(
+        smoothstep(-penumbra, penumbra, height - ceiling),
+        clouds_in_field(field_sample.a),
+    );
 }
 
-// `sun_visibility_at` for the terrain's own surface. Takes the depth of the
-// column's ground under its ceiling as the field recorded it (B) rather than a
+// `sun_at` for the terrain's own surface at field coordinate `uv`. Assumes
+// `params.valid`. Takes the depth of the column's ground under its ceiling as the field recorded it (B) rather than a
 // rendered height: distant terrain LODs sit below the true surface at peaks,
 // under a lit column's ceiling (its own ground), and would read as shadowed. A
 // lit column's depth is 0, and `lift` takes it from the penumbra's midpoint
 // into full sun.
-fn ground_sun_visibility_at(
+fn ground_sun_at(
     field: texture_2d<f32>,
     field_sampler: sampler,
     params: SunShadowParams,
     uv: vec2<f32>,
     lift: f32,
-) -> f32 {
+) -> vec2<f32> {
     let field_sample = textureSampleLevel(field, field_sampler, uv, 0.0);
     let penumbra = max(field_sample.g * params.penumbra_per_metre, MIN_PENUMBRA);
-    return smoothstep(-penumbra, penumbra, lift - field_sample.b);
+    return vec2<f32>(
+        smoothstep(-penumbra, penumbra, lift - field_sample.b),
+        clouds_in_field(field_sample.a),
+    );
 }
 
 // How far `world_pos` is above the terrain's shadow ceiling, in penumbra

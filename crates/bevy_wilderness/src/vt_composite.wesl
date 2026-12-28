@@ -8,7 +8,8 @@
 // derivatives the layer samples take span one level texel (plus the height it
 // climbs, on a side projection): every level is prefiltered at its own density.
 
-@if(VT_LIT) import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_visibility_at, MIN_PENUMBRA};
+@if(VT_LIT) import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_at, MIN_PENUMBRA};
+import bevy_wilderness::cloud_shadow::{CloudShadowParams, cloud_share};
 import bevy_wilderness::surround::{Surround, heightmap_holds, surround_detail_weight, surround_height, surround_read, surround_texel_size};
 
 @group(0) @binding(0) var heightmap_texture: texture_2d<f32>;
@@ -26,6 +27,7 @@ import bevy_wilderness::surround::{Surround, heightmap_holds, surround_detail_we
 @group(0) @binding(10) var surround_texture: texture_2d_array<f32>;
 @group(0) @binding(11) var surround_sun_texture: texture_2d_array<f32>;
 @group(0) @binding(12) var surround_mask_texture: texture_2d_array<f32>;
+@group(0) @binding(13) var cloud_map: texture_2d<f32>;
 @group(1) @binding(0) var<uniform> draw: CompositeDraw;
 
 // `VT_LIT` (`TerrainShading::Simple`): the texel is written lit, as the main
@@ -105,6 +107,7 @@ struct CompositeTerrain {
     has_surround_sun: u32,
     has_surround_masks: u32,
     surround: Surround,
+    clouds: CloudShadowParams,
 }
 
 // Matches `CompositeDraw` in `vt/render.rs`.
@@ -237,13 +240,17 @@ fn height_texel_at(world_xz: vec2<f32>) -> f32 {
     return surround_texel_size(surround_texture, terrain.surround, world_xz);
 }
 
-// The sun reaching the surround's ground at `world_xz`, 0 to 1.
+// The sun reaching the surround's ground at `world_xz`, past its own hills and the
+// clouds, 0 to 1.
 fn surround_sun(world_xz: vec2<f32>) -> f32 {
+    let clouds = CloudShadowParams(terrain.clouds.slant, terrain.clouds.inv_size, terrain.clouds.beyond);
+    let ground = vec3<f32>(world_xz.x, terrain_height(world_xz), world_xz.y);
+    let share = cloud_share(cloud_map, albedo_sampler, clouds, ground);
     if terrain.has_surround_sun == 0u {
-        return 1.0;
+        return share;
     }
     let size = vec2<f32>(textureDimensions(surround_texture));
-    return surround_read(surround_sun_texture, terrain.surround, size, world_xz, 0.0).r;
+    return share * surround_read(surround_sun_texture, terrain.surround, size, world_xz, 0.0).r;
 }
 
 // Central differences across `step` metres. A coarse level passes its own texel
@@ -530,20 +537,21 @@ fn baked_region_contains(i: u32, xz: vec2<f32>) -> bool {
 @if(VT_LIT)
 fn lit_texel(xz: vec2<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     var indirect = light.ambient.rgb;
-    var visible = 1.0;
     let params = light.sun_shadow;
+    // What the terrain leaves of the sun, and what the clouds do.
+    var visible = vec2<f32>(1.0, params.clouds);
     if params.valid > 0.5 {
         let uv = xz * params.inv_world_size + 0.5;
         if terrain.looping != 0u {
-            visible = ground_sun_visibility_at(sun_shadow_field, light_sampler, params, uv, 2.0 * MIN_PENUMBRA);
+            visible = ground_sun_at(sun_shadow_field, light_sampler, params, uv, 2.0 * MIN_PENUMBRA);
         } else if all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)) {
             // The sampler repeats, so keep the read on texel centres at the
             // edges, or it blends in the far edge's shadow.
             let half_texel = 0.5 / vec2<f32>(textureDimensions(sun_shadow_field));
             let inside = clamp(uv, half_texel, 1.0 - half_texel);
-            visible = ground_sun_visibility_at(sun_shadow_field, light_sampler, params, inside, 2.0 * MIN_PENUMBRA);
+            visible = ground_sun_at(sun_shadow_field, light_sampler, params, inside, 2.0 * MIN_PENUMBRA);
         } else if terrain.has_surround != 0u {
-            visible = surround_sun(xz);
+            visible = vec2<f32>(surround_sun(xz), 1.0);
         }
     }
     let count = light.baked.count;
@@ -563,9 +571,9 @@ fn lit_texel(xz: vec2<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
         }
         indirect = baked.rgb * light.baked.exposure;
         // Over a surround, its own shadow is finer than the baked one.
-        visible = select(min(baked.a, visible), baked.a, in_heightmap(xz));
+        visible.x = select(min(baked.a, visible.x), baked.a, in_heightmap(xz));
     }
-    let sun = light.sun_color.rgb * saturate(dot(n, light.sun_direction.xyz)) / 3.14159265 * visible;
+    let sun = light.sun_color.rgb * saturate(dot(n, light.sun_direction.xyz)) / 3.14159265 * visible.x * visible.y;
     return albedo * (indirect + sun);
 }
 

@@ -839,6 +839,28 @@ impl ImportJob {
     }
 }
 
+/// Lower and higher than any ground on Earth, sea floor included, in metres. The
+/// tiles have a few corrupt pixels, which read as either end of what they can hold.
+const EARTH: std::ops::Range<f32> = -11_500.0..9_000.0;
+
+/// Give each height that can't be real the nearest one in its row that can, or in the
+/// rows before it.
+fn mend_corrupt(heights: &mut [f32]) {
+    let mut good = heights.iter().copied().find(|h| EARTH.contains(h)).unwrap_or(0.0);
+    for row in heights.chunks_mut(TILE) {
+        if let Some(first) = row.iter().copied().find(|h| EARTH.contains(h)) {
+            good = first;
+        }
+        for height in row {
+            if EARTH.contains(height) {
+                good = *height;
+            } else {
+                *height = good;
+            }
+        }
+    }
+}
+
 /// Decode one terrarium PNG into meters: `R·256 + G + B/256 − 32768`.
 fn decode_terrarium(bytes: &[u8]) -> Result<Vec<f32>, String> {
     let rgb = image::load_from_memory(bytes)
@@ -851,10 +873,12 @@ fn decode_terrarium(bytes: &[u8]) -> Result<Vec<f32>, String> {
             rgb.height()
         ));
     }
-    Ok(rgb
+    let mut heights: Vec<f32> = rgb
         .pixels()
         .map(|p| p.0[0] as f32 * 256.0 + p.0[1] as f32 + p.0[2] as f32 / 256.0 - 32768.0)
-        .collect())
+        .collect();
+    mend_corrupt(&mut heights);
+    Ok(heights)
 }
 
 /// Clamped bilinear read of the stitched buffer at fractional pixel (x, y).
@@ -904,19 +928,19 @@ mod tests {
         }
     }
 
-    /// Meters of elevation per global mercator pixel in the synthetic ramp —
-    /// small, so even deep-zoom global pixel coordinates stay inside
-    /// terrarium's ±32 km encodable range.
+    /// Meters of elevation per global mercator pixel in the synthetic ramp, from
+    /// 0 at the prime meridian, where the tests import: ground as high as Earth's.
     const RAMP: f64 = 0.01;
 
     /// A synthetic tile source: elevation rises east at [`RAMP`] meters per
     /// global pixel, encoded exactly as terrarium PNG bytes — a
     /// world-spanning ramp the resampler must reproduce.
     fn ramp_fetch() -> Fetch {
-        Arc::new(|_zoom, tx, ty| {
+        Arc::new(|zoom, tx, ty| {
+            let meridian = ((TILE as u64) << zoom) as f64 / 2.0;
             let mut rgb = image::RgbImage::new(TILE as u32, TILE as u32);
             for (px, _py, pixel) in rgb.enumerate_pixels_mut() {
-                let h = (tx * TILE as u64 + px as u64) as f64 * RAMP;
+                let h = ((tx * TILE as u64 + px as u64) as f64 - meridian) * RAMP;
                 let raw = ((h + 32768.0) * 256.0).round() as u32;
                 let _ = ty;
                 pixel.0 = [(raw >> 16) as u8, (raw >> 8) as u8, raw as u8];
@@ -959,6 +983,18 @@ mod tests {
                 tile[i as usize]
             );
         }
+    }
+
+    #[test]
+    fn corrupt_pixels_take_the_ground_beside_them() {
+        let mut heights = vec![1_200.0; TILE * TILE];
+        heights[0] = 32_767.0;
+        heights[TILE + 6] = 1_500.0;
+        heights[TILE + 7] = -32_768.0;
+        heights[2 * TILE..3 * TILE].fill(-32_768.0);
+        mend_corrupt(&mut heights);
+        assert_eq!((heights[0], heights[TILE + 7]), (1_200.0, 1_500.0));
+        assert!(heights.iter().all(|h| (1_200.0..=1_500.0).contains(h)));
     }
 
     #[test]

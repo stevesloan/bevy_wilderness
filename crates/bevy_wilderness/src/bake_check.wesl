@@ -11,6 +11,6 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(clamp(in.uv * size, vec2(0.0), size - 1.0));
     let sample = textureLoad(field, texel, 0);
     // `bake.wesl` keeps R at 1 or more; the clear leaves it 0.
-    let drawn = sample.r >= 0.5 && abs(sample.a - stamp) < 0.5;
+    let drawn = sample.r >= 0.5 && floor(sample.a) == stamp;
     return vec4<f32>(select(0.0, 1.0, drawn), 0.0, 0.0, 1.0);
 }

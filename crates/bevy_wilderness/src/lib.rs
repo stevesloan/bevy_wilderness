@@ -2,6 +2,7 @@ use bevy::{asset::embedded_asset, pbr::ExtendedMaterial, prelude::*, shader::loa
 
 mod baked_light;
 mod clipmap;
+mod cloud_shadow;
 #[cfg(feature = "dev-controls")]
 mod dev_controls;
 mod eye_sun;
@@ -27,6 +28,7 @@ pub use clipmap::{
 };
 #[cfg(feature = "editing")]
 pub use clipmap::{ClipmapStamp, RebakeRequested, ReplaceSurroundSun};
+pub use cloud_shadow::CloudShadow;
 pub use fog_shadow::{FogShadowSize, FogShadowViewer, FogShadowVolume};
 pub use eye_sun::EyeSunlight;
 pub use height_fog::{EdgeLight, HeightFog, HeightFogParams};
@@ -57,6 +59,7 @@ impl Plugin for ClipmapPlugin {
         load_shader_library!(app, "sun_shadow.wesl");
         // The surround's reads, shared by the terrain, composite and bake.
         load_shader_library!(app, "surround.wesl");
+        load_shader_library!(app, "cloud_shadow.wesl");
         embedded_asset!(app, "terrain.wesl");
         embedded_asset!(app, "bake.wesl");
         embedded_asset!(app, "bake_check.wesl");

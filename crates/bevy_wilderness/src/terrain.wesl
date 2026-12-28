@@ -1,7 +1,7 @@
 import bevy_pbr::render::mesh_functions;
 import bevy_pbr::render::view_transformations::position_world_to_clip;
 import bevy_pbr::render::mesh_view_bindings::view;
-import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_visibility_at, MIN_PENUMBRA};
+import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_at, MIN_PENUMBRA};
 import bevy_wilderness::surround::{Surround, heightmap_holds, surround_height};
 
 // Fragment-shading machinery, gated to the pipelines that shade (the forward
@@ -267,6 +267,7 @@ fn sun_shadow_copy() -> SunShadowParams {
         dev.sun_shadow.penumbra_per_metre,
         dev.sun_shadow.valid,
         dev.sun_shadow.top,
+        dev.sun_shadow.clouds,
     );
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(125) var detail_albedo_array: texture_2d_array<f32>;
@@ -1460,28 +1461,29 @@ fn sparkle(p: vec3<f32>, n: vec3<f32>, ground: vec3<f32>, to_eye: vec3<f32>, to_
     );
 }
 
-// The ground's sun shadow, from the field that shadows meshes, tested at the
+// What the terrain leaves of the ground's sun, and what the clouds do, from the
+// field that shadows meshes, tested at the
 // ground height the field recorded rather than the rendered one, which the
 // distant LODs lower at peaks. `uv` is the world's, which the field covers,
 // wrapping with the clipmap's sampler.
-fn ground_sun_visibility(uv: vec2<f32>, beyond: f32) -> f32 {
+fn ground_sun(uv: vec2<f32>, beyond: f32) -> vec2<f32> {
     if dev.sun_shadow.valid < 0.5 {
-        return 1.0;
+        return vec2<f32>(1.0, dev.sun_shadow.clouds);
     }
     let looping = (flags & 8u) != 0u;
     if looping {
-        return ground_sun_visibility_at(sun_shadow_field, vt_sampler, sun_shadow_copy(), uv, 2.0 * MIN_PENUMBRA);
+        return ground_sun_at(sun_shadow_field, vt_sampler, sun_shadow_copy(), uv, 2.0 * MIN_PENUMBRA);
     }
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
-        // Past the field, a surround's own shadow, which the clipmap holds
-        // there in place of the cavity.
-        return select(1.0, beyond, (flags & 128u) != 0u);
+        // Past the field, a surround's own shadow with the clouds' in it, which
+        // the clipmap holds there in place of the cavity.
+        return select(vec2<f32>(1.0, dev.sun_shadow.clouds), vec2<f32>(beyond, 1.0), (flags & 128u) != 0u);
     }
     // The sampler repeats, so keep the read on texel centres at the edges, or
     // it blends in the far edge's shadow.
     let half_texel = 0.5 / vec2<f32>(textureDimensions(sun_shadow_field));
     let inside = clamp(uv, half_texel, 1.0 - half_texel);
-    return ground_sun_visibility_at(sun_shadow_field, vt_sampler, sun_shadow_copy(), inside, 2.0 * MIN_PENUMBRA);
+    return ground_sun_at(sun_shadow_field, vt_sampler, sun_shadow_copy(), inside, 2.0 * MIN_PENUMBRA);
 }
 
 // How far over its material's mean Simple's detail may brighten the ground. A
@@ -1657,11 +1659,11 @@ fn fragment(
     let base_normal = vt.normal;
     // Baked light needs the shading normal, so it's sampled after the detail
     // overlay below; until then the shadow field's sun visibility stands.
-    var sun_vis = 1.0;
+    var ground_shade = vec2<f32>(1.0);
     var relief_sun = 1.0;
     var grains = 0.0;
     @if(!WILDERNESS_SIMPLE) {
-        sun_vis = ground_sun_visibility(uv, vt.albedo.a);
+        ground_shade = ground_sun(uv, vt.albedo.a);
     }
 
     @if(WILDERNESS_SIMPLE && !PREPASS_PIPELINE) {
@@ -1891,9 +1893,9 @@ fn fragment(
     if baked.found {
         // Past the heightmap a surround's own shadow is finer than the baked one.
         let past = (flags & 128u) != 0u && (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)));
-        sun_vis = select(baked.sun_visibility, min(baked.sun_visibility, sun_vis), past);
+        ground_shade.x = select(baked.sun_visibility, min(baked.sun_visibility, ground_shade.x), past);
     }
-    sun_vis *= relief_sun;
+    let sun_vis = ground_shade.x * ground_shade.y * relief_sun;
 
     @if(PREPASS_PIPELINE)
     let out = deferred_output(in_modified, pbr_input);

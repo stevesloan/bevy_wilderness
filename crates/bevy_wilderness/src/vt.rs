@@ -30,8 +30,12 @@ use bevy::{
 
 use crate::{
     Clipmap, ClipmapReady, MAX_TERRAIN_LAYERS, SunShadowParams, TerrainBakedLight, TerrainQuality,
-    TerrainShading, TerrainSunShadow, baked_light::BakedLightParams, clipmap::ClipmapMaterials,
-    material::GridMaterial, rvt::ClipmapRvt,
+    TerrainShading, TerrainSunShadow,
+    baked_light::BakedLightParams,
+    clipmap::ClipmapMaterials,
+    cloud_shadow::{CloudShadow, CloudShadowParams},
+    material::GridMaterial,
+    rvt::ClipmapRvt,
 };
 
 /// Levels the main pass's uniform has room for, the whole-world level included.
@@ -187,6 +191,7 @@ pub(crate) struct CompositeTerrain {
     pub(crate) has_surround_sun: u32,
     pub(crate) has_surround_masks: u32,
     pub(crate) surround: crate::material::SurroundParams,
+    pub(crate) clouds: CloudShadowParams,
 }
 
 /// The light a lit composite (`TerrainShading::Simple`) shades each texel with.
@@ -217,6 +222,8 @@ pub(crate) struct VtSources {
     pub(crate) surround: AssetId<Image>,
     pub(crate) surround_sun: AssetId<Image>,
     pub(crate) surround_masks: AssetId<Image>,
+    /// The clipmap's [`CloudShadow`], or Bevy's white image.
+    pub(crate) clouds: AssetId<Image>,
     pub(crate) vt_albedo: AssetId<Image>,
     pub(crate) vt_normal: AssetId<Image>,
     /// A lit composite's shadow field and baked light atlas. The field stands
@@ -590,6 +597,7 @@ pub(crate) fn update_vt(
         &crate::clipmap::ClipmapSurround,
         Option<&TerrainSunShadow>,
         Option<&TerrainBakedLight>,
+        Option<&CloudShadow>,
     )>,
     mut materials: ResMut<Assets<ExtendedMaterial<StandardMaterial, GridMaterial>>>,
 ) {
@@ -597,7 +605,7 @@ pub(crate) fn update_vt(
     let done: HashSet<u64> = done.0.lock().unwrap().drain(..).collect();
     let mut messages = Vec::new();
 
-    for (entity, clipmap, mut vt, mats, surround, shadow, baked) in &mut clipmaps {
+    for (entity, clipmap, mut vt, mats, surround, shadow, baked, clouds) in &mut clipmaps {
         let Some(heightmap) = images.get(&clipmap.heightmap) else {
             continue;
         };
@@ -664,6 +672,7 @@ pub(crate) fn update_vt(
             surround: surround.heights.id(),
             surround_sun: surround.sun.id(),
             surround_masks: surround.masks.id(),
+            clouds: clouds.map_or(AssetId::default(), |clouds| clouds.map.id()),
             vt_albedo: vt.albedo.id(),
             vt_normal: vt.normal.id(),
             sun_shadow: light.map_or(AssetId::default(), |(shadow, _)| shadow.field.id()),
@@ -682,6 +691,7 @@ pub(crate) fn update_vt(
             has_surround_sun: surround.has_sun as u32,
             has_surround_masks: surround.has_masks as u32,
             surround: surround.params,
+            clouds: CloudShadowParams::of(clouds),
         };
         let params = TerrainParams::from_clipmap(clipmap);
         let light = light.map(|(_, light)| light);
