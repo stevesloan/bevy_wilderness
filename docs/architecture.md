@@ -190,9 +190,11 @@ and steps over a summit between two. From mip 3 (`FIRST_LIFTED`) each texel is
 raised by the most the ground within half a cell stands over the ring's surface,
 so peaks keep their height and an even slope stays put (`lift_to_peaks`).
 
-**The end.** Over the last 15% of `Clipmap::reach` the haze thickens until
-nothing shows through and takes the colour of `HeightFog::edge`, the sky's light
-just under the horizon, so the last ring's straight edge doesn't show.
+**The end.** Over the last of `Clipmap::reach` the haze takes the colour of
+`HeightFog::edge`, the sky's light about the horizon, and from 40% of the way out the
+ground fades into that sky, so the last ring's straight edge doesn't show. The
+fade is even in view angle (`edge_shares`): from the air, the last few percent of
+the ground is a pixel or two, and a fade by distance is a line there.
 
 ## 5. Material — `GridMaterial`
 

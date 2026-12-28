@@ -30,7 +30,7 @@ import bevy_pbr::light_probe::environment_map;
 
 // Shared with every other material that fogs itself.
 @if(WILDERNESS_SHADE)
-import bevy_wilderness::fog_functions::{HeightFog, apply_fog_layers, fog_layers, fog_sunlit_share};
+import bevy_wilderness::fog_functions::{HeightFog, apply_fog_layers, fog_layers, fog_sunlit_share, mist_light};
 @if(WILDERNESS_VERTEX_FOG)
 import bevy_wilderness::fog_functions::{
     fog_veil, height_fog_layers, height_fog_on, forward_glow, haze_light, PoolRay, pool_ray, pool_ray_depth, veil_of,
@@ -189,11 +189,11 @@ fn fog_copy() -> HeightFog {
     );
 }
 
-// The rings end in a straight line. Over the last of their reach the haze
-// thickens until nothing shows through and takes the colour of the sky behind,
-// so the ground runs out as the air does.
-const EDGE_START: f32 = 0.85;
-const EDGE_HAZE: f32 = 6.0;
+// The rings end in a straight line. Over the last of their reach the haze takes
+// the colour of the sky behind, then the ground fades into that sky, as it does
+// where the air runs on. The shares of the reach where each starts:
+const EDGE_TINT: f32 = 0.35;
+const EDGE_START: f32 = 0.4;
 // The table's layout: `EdgeLight::COLUMNS`, `ROWS_UNDER`, `ROWS`, `DOWN` and `UP`.
 const EDGE_COLUMNS: u32 = 32u;
 const EDGE_ROWS_UNDER: u32 = 8u;
@@ -201,15 +201,15 @@ const EDGE_ROWS: u32 = 12u;
 const EDGE_DOWN: f32 = 0.22;
 const EDGE_UP: f32 = 0.12;
 
+// How far the haze has the sky's colour, and how far the ground has faded, 0 to 1:
+// evenly down the view, not along the ground. From the air the far half of level
+// ground is a degree or so of it, and a fade by distance is a line there.
 @if(WILDERNESS_SHADE)
-fn edge_share(world: vec3<f32>) -> f32 {
+fn edge_shares(world: vec3<f32>) -> vec2<f32> {
     let away = distance(world.xz, view.world_position.xz) / max(dev.reach, 1.0);
-    return smoothstep(EDGE_START, 1.0, away);
-}
-
-@if(WILDERNESS_SHADE)
-fn haze_at_edge(layers: vec3<f32>, share: f32) -> vec3<f32> {
-    return layers + vec3<f32>(0.0, 0.0, EDGE_HAZE * share * share * share);
+    let under_end = 1.0 / max(away, 1e-4) - 1.0;
+    let starts = 1.0 / vec2<f32>(EDGE_TINT, EDGE_START) - 1.0;
+    return 1.0 - smoothstep(vec2<f32>(0.0), starts, vec2<f32>(under_end));
 }
 
 // The sky's light toward `dir`. Matches `EdgeLight::toward`.
@@ -248,6 +248,15 @@ fn fog_at_edge(share: f32, world: vec3<f32>) -> HeightFog {
     here.haze_back *= 1.0 - share;
     here.haze_glow *= 1.0 - share;
     return here;
+}
+
+// What shows past the ground's end, the way of `world`, exposed: the sky, behind
+// the `mist` this side of it, its optical depth.
+@if(WILDERNESS_SHADE)
+fn past_edge(world: vec3<f32>, mist: f32) -> vec3<f32> {
+    let dir = normalize(world - view.world_position);
+    let light = mist_light(fog_copy(), dot(dir, fog.sun_direction), 1.0);
+    return mix(light, sky_at_edge(dir), exp(-mist * fog.extinction)) * view.exposure;
 }
 
 @if(WILDERNESS_SHADE)
@@ -562,14 +571,16 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> TerrainVertex {
     out.position = position_world_to_clip(out.world_position.xyz);
 
     @if(WILDERNESS_VERTEX_FOG) {
-        let edge = edge_share(out.world_position.xyz);
-        let here = fog_at_edge(edge, out.world_position.xyz);
-        let layers = haze_at_edge(height_fog_layers(here, view.world_position, out.world_position.xyz), edge);
+        let edge = edge_shares(out.world_position.xyz);
+        let here = fog_at_edge(edge.x, out.world_position.xyz);
+        let layers = height_fog_layers(here, view.world_position, out.world_position.xyz);
         @if(WILDERNESS_POOLED_MIST) {
             let mist = pool_ray(here, mist_pool, vt_sampler, view.world_position, out.world_position.xyz);
             let cos_sun = dot(normalize(out.world_position.xyz - view.world_position), here.sun_direction);
             out.pool = vec4<f32>(mist.over, mist.spacing);
-            out.depths = vec4<f32>(mist.density, layers.yz);
+            // As more haze, which has the sky's colour by the end.
+            let fade = -log(max(1.0 - edge.y, 1e-3));
+            out.depths = vec4<f32>(mist.density, layers.y, layers.z + fade);
             out.lights = vec4<f32>(haze_light(here, cos_sun, 1.0), forward_glow(cos_sun, here.sun_forward));
         }
         @if(!WILDERNESS_POOLED_MIST)
@@ -577,8 +588,11 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> TerrainVertex {
         @if(!WILDERNESS_POOLED_MIST)
         if height_fog_on(here) {
             let veil = fog_veil(here, layers, view.world_position, out.world_position.xyz, view.exposure, 1.0);
-            out.fog_transmittance = veil.transmittance;
+            out.fog_transmittance = veil.transmittance * (1.0 - edge.y);
             out.fog_light = veil.light;
+            if edge.y > 0.0 {
+                out.fog_light = mix(veil.light, past_edge(out.world_position.xyz, layers.x), edge.y);
+            }
         }
     }
 
@@ -765,14 +779,15 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
     let emissive = in.material.emissive.rgb * base_color.a;
     var color = view.exposure * (direct + indirect) + emissive;
     if fog.density + fog.molecule_density + fog.aerosol_density > 0.0 {
-        let edge = edge_share(in.world_position.xyz);
-        let fog_now = fog_at_edge(edge, in.world_position.xyz);
-        let layers = haze_at_edge(
-            fog_layers(fog_now, mist_pool, vt_sampler, view.world_position, in.world_position.xyz), edge,
-        );
+        let edge = edge_shares(in.world_position.xyz);
+        let fog_now = fog_at_edge(edge.x, in.world_position.xyz);
+        let layers = fog_layers(fog_now, mist_pool, vt_sampler, view.world_position, in.world_position.xyz);
         var sunlit = fog_sunlit_share(fog_now, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, layers);
-        sunlit = mix(sunlit, 1.0, edge);
+        sunlit = mix(sunlit, 1.0, edge.x);
         color = apply_fog_layers(fog_now, layers, color, view.world_position, in.world_position.xyz, view.exposure, sunlit);
+        if edge.y > 0.0 {
+            color = mix(color, past_edge(in.world_position.xyz, layers.x), edge.y);
+        }
     }
     return vec4<f32>(color, base_color.a);
 }
@@ -1652,14 +1667,15 @@ fn fragment(
     @if(WILDERNESS_SIMPLE && !PREPASS_PIPELINE) {
         var simple_color = simple_ground(vt, in.world_position.xyz) * view.exposure;
         if fog.density + fog.molecule_density + fog.aerosol_density > 0.0 {
-            let simple_edge = edge_share(in.world_position.xyz);
-            let simple_fog = fog_at_edge(simple_edge, in.world_position.xyz);
-            let simple_layers = haze_at_edge(
-                fog_layers(simple_fog, mist_pool, vt_sampler, view.world_position, in.world_position.xyz), simple_edge,
-            );
+            let simple_edge = edge_shares(in.world_position.xyz);
+            let simple_fog = fog_at_edge(simple_edge.x, in.world_position.xyz);
+            let simple_layers = fog_layers(simple_fog, mist_pool, vt_sampler, view.world_position, in.world_position.xyz);
             var simple_sunlit = fog_sunlit_share(simple_fog, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, simple_layers);
-            simple_sunlit = mix(simple_sunlit, 1.0, simple_edge);
+            simple_sunlit = mix(simple_sunlit, 1.0, simple_edge.x);
             simple_color = apply_fog_layers(simple_fog, simple_layers, simple_color, view.world_position, in.world_position.xyz, view.exposure, simple_sunlit);
+            if simple_edge.y > 0.0 {
+                simple_color = mix(simple_color, past_edge(in.world_position.xyz, simple_layers.x), simple_edge.y);
+            }
         }
         return simple_output(simple_color);
     }
