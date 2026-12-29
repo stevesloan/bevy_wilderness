@@ -8,7 +8,8 @@
 // derivatives the layer samples take span one level texel (plus the height it
 // climbs, on a side projection): every level is prefiltered at its own density.
 
-@if(VT_LIT) import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_at, MIN_PENUMBRA};
+@if(VT_LIT) import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_at, sun_visibility_at, MIN_PENUMBRA};
+@if(VT_LIT) import bevy_wilderness::fog_functions::{pool_read, soft_sun, sun_under_mist};
 import bevy_wilderness::cloud_shadow::{CloudShadowParams, cloud_share};
 import bevy_wilderness::surround::{Surround, heightmap_holds, surround_detail_weight, surround_height, surround_read, surround_texel_size};
 
@@ -38,6 +39,7 @@ import bevy_wilderness::surround::{Surround, heightmap_holds, surround_detail_we
 @if(VT_LIT) @group(2) @binding(1) var sun_shadow_field: texture_2d<f32>;
 @if(VT_LIT) @group(2) @binding(2) var baked_light_atlas: texture_2d<f32>;
 @if(VT_LIT) @group(2) @binding(3) var light_sampler: sampler;
+@if(VT_LIT) @group(2) @binding(4) var mist_pool: texture_2d<f32>;
 
 // Matches `BakedRegionGpu`.
 @if(VT_LIT)
@@ -55,6 +57,15 @@ struct BakedLight {
     patch_fade: f32,
     regions: array<BakedRegion, 8>,
 }
+// Matches `CompositeMist` in `vt.rs`.
+@if(VT_LIT)
+struct CompositeMist {
+    inv_size: vec2<f32>,
+    reach: f32,
+    // 0 for none.
+    density: f32,
+    falloff: f32,
+}
 // Matches `CompositeLight` in `vt.rs`.
 @if(VT_LIT)
 struct CompositeLight {
@@ -63,6 +74,7 @@ struct CompositeLight {
     ambient: vec4<f32>,
     sun_shadow: SunShadowParams,
     baked: BakedLight,
+    mist: CompositeMist,
 }
 
 struct TerrainParams {
@@ -535,7 +547,7 @@ fn baked_region_contains(i: u32, xz: vec2<f32>) -> bool {
 // `albedo` lit by the baked light (or the ambient outside it) and the sun, in
 // the scene's light units: what the main pass multiplies by the exposure.
 @if(VT_LIT)
-fn lit_texel(xz: vec2<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+fn lit_texel(xz: vec2<f32>, height: f32, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     var indirect = light.ambient.rgb;
     let params = light.sun_shadow;
     // What the terrain leaves of the sun, and what the clouds do.
@@ -573,7 +585,21 @@ fn lit_texel(xz: vec2<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
         // Over a surround, its own shadow is finer than the baked one.
         visible.x = select(min(baked.a, visible.x), baked.a, in_heightmap(xz));
     }
-    let sun = light.sun_color.rgb * saturate(dot(n, light.sun_direction.xyz)) / 3.14159265 * visible.x * visible.y;
+    var direct = visible.x * visible.y;
+    if light.mist.density > 0.0 {
+        let here = pool_read(light.mist.inv_size, light.mist.reach, mist_pool, light_sampler, xz);
+        let left = sun_under_mist(light.mist.density, light.mist.falloff, here, height, light.sun_direction.y);
+        // The mist takes the sun at its top, over what shades the ground.
+        var above = direct;
+        if params.valid > 0.5 && terrain.looping == 0u && in_heightmap(xz) {
+            let half_texel = 0.5 / vec2<f32>(textureDimensions(sun_shadow_field));
+            let inside = clamp(xz * params.inv_world_size + 0.5, half_texel, 1.0 - half_texel);
+            above = sun_visibility_at(sun_shadow_field, light_sampler, params, inside, max(height, here.x));
+        }
+        indirect += soft_sun(light.sun_color.rgb, light.sun_direction.y, left.y * above, n);
+        direct *= left.x;
+    }
+    let sun = light.sun_color.rgb * saturate(dot(n, light.sun_direction.xyz)) / 3.14159265 * direct;
     return albedo * (indirect + sun);
 }
 
@@ -609,7 +635,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> CompositeOutput {
     }
     out.albedo = vec4<f32>(splat.color, spare);
     @if(VT_LIT) {
-        out.albedo = vec4<f32>(lit_texel(world_xz, splat.normal, splat.color), spare);
+        out.albedo = vec4<f32>(lit_texel(world_xz, height, splat.normal, splat.color), spare);
     }
     // Alpha is the colour's brightness before the light, for `simple_ground`.
     out.normal = vec4<f32>(oct_encode(splat.normal), splat.roughness, dot(splat.color, vec3<f32>(0.2126, 0.7152, 0.0722)));

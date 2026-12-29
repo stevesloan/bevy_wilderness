@@ -29,8 +29,8 @@ use bevy::{
 };
 
 use crate::{
-    Clipmap, ClipmapReady, MAX_TERRAIN_LAYERS, SunShadowParams, TerrainBakedLight, TerrainQuality,
-    TerrainShading, TerrainSunShadow,
+    Clipmap, ClipmapReady, HeightFog, MAX_TERRAIN_LAYERS, MistPoolMap, SunShadowParams,
+    TerrainBakedLight, TerrainFog, TerrainQuality, TerrainShading, TerrainSunShadow,
     baked_light::BakedLightParams,
     clipmap::ClipmapMaterials,
     cloud_shadow::{CloudShadow, CloudShadowParams},
@@ -206,6 +206,32 @@ pub(crate) struct CompositeLight {
     pub(crate) ambient: Vec4,
     pub(crate) sun_shadow: SunShadowParams,
     pub(crate) baked: BakedLightParams,
+    pub(crate) mist: CompositeMist,
+}
+
+/// The pooled mist over the ground a lit composite shades: [`MistPoolMap`]'s scale, and
+/// the fog's. Matches `CompositeMist` in `vt_composite.wesl`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
+pub(crate) struct CompositeMist {
+    inv_size: Vec2,
+    reach: f32,
+    /// 0 for none.
+    density: f32,
+    falloff: f32,
+}
+
+impl CompositeMist {
+    fn of(fog: &HeightFog, pool: &MistPoolMap) -> Self {
+        let Some(surface) = pool.surface().filter(|_| fog.pool.is_some()) else {
+            return Self::default();
+        };
+        Self {
+            inv_size: surface.inv_size(),
+            reach: surface.reach(),
+            density: fog.density,
+            falloff: fog.falloff,
+        }
+    }
 }
 
 /// The images one composite reads and writes.
@@ -230,6 +256,8 @@ pub(crate) struct VtSources {
     /// in for the atlas when there's no baked light (no region reads it then).
     pub(crate) sun_shadow: AssetId<Image>,
     pub(crate) baked_atlas: AssetId<Image>,
+    /// [`MistPoolMap`]'s, for a lit composite.
+    pub(crate) mist_pool: AssetId<Image>,
 }
 
 /// One rect of one level to composite.
@@ -546,6 +574,8 @@ pub(crate) struct SceneLight<'w, 's> {
     suns: Query<'w, 's, (&'static DirectionalLight, &'static GlobalTransform)>,
     ambients: Query<'w, 's, &'static AmbientLight, With<Camera3d>>,
     global_ambient: Option<Res<'w, GlobalAmbientLight>>,
+    fog: Res<'w, TerrainFog>,
+    pool: Res<'w, MistPoolMap>,
 }
 
 impl SceneLight<'_, '_> {
@@ -573,6 +603,7 @@ impl SceneLight<'_, '_> {
             ambient,
             sun_shadow: shadow.params,
             baked: baked.map(BakedLightParams::from_baked).unwrap_or_default(),
+            mist: CompositeMist::of(&self.fog.0, &self.pool),
         }
     }
 }
@@ -681,6 +712,7 @@ pub(crate) fn update_vt(
                 (Some((shadow, _)), None) => shadow.field.id(),
                 (None, _) => AssetId::default(),
             },
+            mist_pool: light.map_or(AssetId::default(), |_| scene_light.pool.image.id()),
         };
         let terrain = CompositeTerrain {
             minmax: Vec2::new(clipmap.min, clipmap.max),

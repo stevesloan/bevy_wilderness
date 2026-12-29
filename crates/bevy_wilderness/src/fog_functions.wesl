@@ -87,23 +87,66 @@ fn layers_along(fog: HeightFog, origin_y: f32, dist: f32, dir_y: f32) -> vec3<f3
 
 // Where `world_xz` is on the pool's map: with a surround the heightmap takes the
 // middle two thirds of it, and the country out to `pool_reach` the rest.
-fn pool_uv(fog: HeightFog, world_xz: vec2<f32>) -> vec2<f32> {
-    let from_middle = world_xz * fog.pool_inv_size;
-    if fog.pool_reach <= 1.0 {
+fn pool_uv(inv_size: vec2<f32>, reach: f32, world_xz: vec2<f32>) -> vec2<f32> {
+    let from_middle = world_xz * inv_size;
+    if reach <= 1.0 {
         return from_middle + 0.5;
     }
     let within = 2.0 / 3.0;
-    let far = 0.5 * within + (abs(from_middle) - 0.5) * (1.0 - within) / (fog.pool_reach - 1.0);
+    let far = 0.5 * within + (abs(from_middle) - 0.5) * (1.0 - within) / (reach - 1.0);
     return sign(from_middle) * min(abs(from_middle) * within, far) + 0.5;
 }
 
 // The pool's surface height, the mist's share, the sun on it and how far each way
 // from `world_xz` it lies like that.
 fn pool_at(fog: HeightFog, pool: texture_2d<f32>, pool_sampler: sampler, world_xz: vec2<f32>) -> vec4<f32> {
+    return pool_read(fog.pool_inv_size, fog.pool_reach, pool, pool_sampler, world_xz);
+}
+
+// `pool_at` for a caller that has no copy of the fog to pass.
+fn pool_read(
+    inv_size: vec2<f32>,
+    reach: f32,
+    pool: texture_2d<f32>,
+    pool_sampler: sampler,
+    world_xz: vec2<f32>,
+) -> vec4<f32> {
     // Texel centres hold the edges, whatever the sampler does past them.
     let edge = 0.5 / vec2<f32>(textureDimensions(pool));
-    let uv = clamp(pool_uv(fog, world_xz), edge, 1.0 - edge);
+    let uv = clamp(pool_uv(inv_size, reach, world_xz), edge, 1.0 - edge);
     return textureSampleLevel(pool, pool_sampler, uv, 0.0);
+}
+
+// The share of what a droplet scatters that it turns aside; the rest goes on much as
+// it was. `mist_pool.rs` lights the pools by the same.
+const TURNED: f32 = 0.15;
+
+// Whether `sun_under_mist` has anything to say at `height` in the pool `here`: past this
+// the mist over it takes a thousandth of what a wisp would.
+fn under_mist(falloff: f32, here: vec4<f32>, height: f32) -> bool {
+    return here.y > 0.0 && height < here.x + 7.0 / falloff;
+}
+
+// The sun left at `height` in the pool `here` (`pool_at`), `up` the sine of the sun's
+// height: in x the share that still comes straight from it, casting shadows, and in y
+// the share of its light on level ground that comes down from all over the mist instead.
+//
+// Half of what a droplet scatters is bent by a few degrees at most, and still the sun
+// to a shadow. All that gets down, x and y together, is a cloud's in two streams.
+fn sun_under_mist(density: f32, falloff: f32, here: vec4<f32>, height: f32, up: f32) -> vec2<f32> {
+    let over = height - here.x;
+    let depth = density * here.y * (max(-over, 0.0) + exp(-falloff * max(over, 0.0)) / falloff);
+    let sine = max(up, 0.02);
+    let straight = exp(-0.5 * depth / sine);
+    let turned = TURNED * depth;
+    let all = (2.0 / 3.0 + sine + (2.0 / 3.0 - sine) * exp(-turned / sine)) / (4.0 / 3.0 + turned);
+    return vec2<f32>(straight, max(all - straight, 0.0));
+}
+
+// What `soft` of a sun of `color` (`sun_under_mist`'s y) lights a surface facing `n`
+// with, for its albedo to multiply: even over the sky, so by how much of that it faces.
+fn soft_sun(color: vec3<f32>, up: f32, soft: f32, n: vec3<f32>) -> vec3<f32> {
+    return color * (soft * max(up, 0.0) * (0.5 + 0.5 * n.y) / 3.14159265);
 }
 
 // Where along `dist` metres from `origin` toward `dir` a ray is over the pool's

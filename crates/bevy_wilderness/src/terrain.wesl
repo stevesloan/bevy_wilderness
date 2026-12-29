@@ -1,7 +1,7 @@
 import bevy_pbr::render::mesh_functions;
 import bevy_pbr::render::view_transformations::position_world_to_clip;
 import bevy_pbr::render::mesh_view_bindings::view;
-import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_at, MIN_PENUMBRA};
+import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_at, sun_visibility, MIN_PENUMBRA};
 import bevy_wilderness::surround::{Surround, heightmap_holds, surround_height};
 
 // Fragment-shading machinery, gated to the pipelines that shade (the forward
@@ -30,7 +30,9 @@ import bevy_pbr::light_probe::environment_map;
 
 // Shared with every other material that fogs itself.
 @if(WILDERNESS_SHADE)
-import bevy_wilderness::fog_functions::{HeightFog, apply_fog_layers, fog_layers, fog_sunlit_share, mist_light, mist_sunlit};
+import bevy_wilderness::fog_functions::{
+    HeightFog, apply_fog_layers, fog_layers, fog_sunlit_share, mist_light, mist_sunlit, pool_read, soft_sun, sun_under_mist,
+};
 @if(WILDERNESS_VERTEX_FOG)
 import bevy_wilderness::fog_functions::{
     fog_veil, height_fog_layers, height_fog_on, EVEN_SHARE, forward_glow, haze_light, PoolRay, pool_ray, pool_ray_depth,
@@ -644,8 +646,15 @@ fn specular_occlusion_from_ao(n_dot_v: f32, ao: f32, roughness: f32) -> f32 {
 // `baked`, when `found`, replaces the environment map's diffuse and the flat
 // ambient; the caller has already taken its sun visibility into `sun_vis`.
 // `flash` is what the ground's grains mirror to the eye, over the sun's
-// illuminance.
-fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSample, flash: f32) -> vec4<f32> {
+// illuminance, and `soft` the sun that mist over the ground scatters down on it
+// (`sun_under_mist`).
+fn terrain_apply_lighting(
+    in: pbr_types::PbrInput,
+    sun_vis: f32,
+    soft: f32,
+    baked: BakedSample,
+    flash: f32,
+) -> vec4<f32> {
     let base_color = in.material.base_color;
     let metallic = in.material.metallic;
     let perceptual_roughness = in.material.perceptual_roughness;
@@ -778,6 +787,11 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
     if !baked.found {
         // Flat ambient ignores the normal entirely; keep it on the shading normal.
         indirect += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, in.diffuse_occlusion);
+    }
+
+    if soft > 0.0 && n_dir > 0u {
+        let sun = lights.directional_lights[0];
+        indirect += diffuse_color * diffuse_occ * soft_sun(sun.color.rgb, sun.direction_to_light.y, soft, in.N);
     }
 
     let emissive = in.material.emissive.rgb * base_color.a;
@@ -1651,7 +1665,7 @@ fn fragment(
         var out: FragmentOutput;
         @if(!PREPASS_PIPELINE) {
         // Sun visibility 1.0: there's no valid bake to shadow with.
-        out.color = terrain_apply_lighting(clay_pbr, 1.0, no_baked_light(), 0.0);
+        out.color = terrain_apply_lighting(clay_pbr, 1.0, 0.0, no_baked_light(), 0.0);
         out.color = main_pass_post_lighting_processing(clay_pbr, out.color);
         }
         return out;
@@ -1898,7 +1912,21 @@ fn fragment(
         let past = (flags & 128u) != 0u && (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)));
         ground_shade.x = select(baked.sun_visibility, min(baked.sun_visibility, ground_shade.x), past);
     }
-    let sun_vis = ground_shade.x * ground_shade.y * relief_sun;
+    var sun_vis = ground_shade.x * ground_shade.y * relief_sun;
+    var soft = 0.0;
+    if fog.density > 0.0 && fog.pool_inv_size.x > 0.0 {
+        let ground = in.world_position.xyz;
+        let here = pool_read(fog.pool_inv_size, fog.pool_reach, mist_pool, vt_sampler, ground.xz);
+        let left = sun_under_mist(fog.density, fog.falloff, here, ground.y, fog.sun_direction.y);
+        // The mist takes the sun at its top, over what shades the ground.
+        var above = ground_shade.x * ground_shade.y;
+        if all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)) {
+            let top = vec3<f32>(ground.x, max(ground.y, here.x), ground.z);
+            above = sun_visibility(sun_shadow_field, vt_sampler, sun_shadow_copy(), top);
+        }
+        soft = left.y * above;
+        sun_vis *= left.x;
+    }
 
     @if(PREPASS_PIPELINE)
     let out = deferred_output(in_modified, pbr_input);
@@ -1922,7 +1950,7 @@ fn fragment(
                 footprint,
             );
         }
-        out.color = terrain_apply_lighting(pbr_input, sun_vis, baked, flash);
+        out.color = terrain_apply_lighting(pbr_input, sun_vis, soft, baked, flash);
         out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     }
 

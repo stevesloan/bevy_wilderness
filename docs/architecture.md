@@ -544,6 +544,13 @@ is mist in the open air. The sun at the far end is read where the mist seen ther
 lies, not on the floor behind it. The fog shadow volume and `MistSunlight` leave
 pooled mist to its map.
 
+The ground under it reads the map too (`sun_under_mist`): the straight sun fades by half
+the mist's depth along it, diffraction being the other half, and what a two-stream cloud
+of that depth would pass besides comes down as soft light (`soft_sun`), shaded by the
+shadow field at the mist's top. A lit composite does this per texel, so `CompositeMist`
+and the map are part of what it's recomposited for; the full shading does it per pixel,
+0.10 to 0.15 ms at 2560 × 1440 on an RX 6800 XT.
+
 **Heightmaps.** R16Unorm KTX2 is the master format. 16-bit PNGs decode as
 `R16Uint`; `retag_png_heightmaps` relabels them `R16Unorm` in place (identical
 bytes) before anything reads them.

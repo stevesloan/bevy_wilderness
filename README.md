@@ -144,7 +144,8 @@ carries on into a `ClipmapSurround`. It holds the sun on the mist too, so a shad
 bank lies blue beside a sunlit one whatever `HeightFog::shadow` is. A sight line
 reads it at `pool_steps` points, a texture fetch each per fogged pixel, and once more
 where it ends in the mist; 2 is the least, and `Simple` terrain reads those per
-vertex.
+vertex. Under the mist the ground loses the sun's hard light and gets most of it back
+as soft light from all over, so shadows go faint the deeper it lies.
 
 **The terrain's shadow in the fog.** With `HeightFog::shadow` set to a
 `FogShadowSize`, the sun shadow field is marched once a frame into a world-aligned
@@ -162,7 +163,9 @@ before tonemapping. For the shadow too, bind `FogShadowVolume::image` as a 3D
 texture with its own sampler, and follow the handle: it's replaced when the
 volume's size changes. For pooled mist, bind `MistPoolMap::image` (a 2D texture,
 linear sampler) and call `fog_layers`, then `apply_fog_layers`; follow its handle
-the same way. Without it a pooled mist is missing, and only the haze shows.
+the same way. Without it a pooled mist is missing, and only the haze shows. To light a
+material under the mist as the ground is, multiply its sun by the x of
+`sun_under_mist` and add `soft_sun` of its y.
 
 ## Compatible Bevy versions
 

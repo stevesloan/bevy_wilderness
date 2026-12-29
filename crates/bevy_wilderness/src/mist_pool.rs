@@ -72,7 +72,8 @@ const PATCHY: f32 = 0.6;
 const BILLOWY: f32 = 0.2;
 const BANKED: f32 = 0.45;
 /// The share of light a droplet turns aside enough to count as scattered: past
-/// Henyey-Greenstein's g of 0.85, the rest goes on as sunlight.
+/// Henyey-Greenstein's g of 0.85, the rest goes on as sunlight. Also in
+/// fog_functions.wesl.
 const TURNED: f32 = 0.15;
 /// Half as wide as a pool is told apart from a wider one, cells.
 const WIDEST: f32 = 16.0;
@@ -298,6 +299,13 @@ impl PoolSurface {
     pub fn density(&self, xz: Vec2, height: f32, falloff: f32) -> f32 {
         let (surface, share) = self.at(xz);
         share * (-falloff * (height - surface).max(0.0)).max(-60.0).exp()
+    }
+
+    /// The mist straight up from `height` over `xz`, as metres of the pool's own.
+    pub fn overhead(&self, xz: Vec2, height: f32, falloff: f32) -> f32 {
+        let (surface, share) = self.at(xz);
+        let over = height - surface;
+        share * ((-over).max(0.0) + (-falloff * over.max(0.0)).exp() / falloff)
     }
 
     /// World XZ to the heightmap's own UV, as `uv = xz * scale + 0.5`.
@@ -1016,6 +1024,16 @@ mod tests {
         assert_eq!(pool.density(Vec2::new(0.0, 511.9), 0.0, 0.1), 0.0);
         assert_eq!(pool.density(Vec2::new(0.0, 600.0), 0.0, 0.1), 0.0);
         assert!(pool.density(Vec2::ZERO, 0.0, 0.1) > 0.5);
+    }
+
+    #[test]
+    fn mist_overhead_is_the_depth_and_the_thin_top() {
+        let pool = pool(valley, 60.0);
+        let (surface, share) = pool.at(Vec2::ZERO);
+        let over = |height: f32| pool.overhead(Vec2::ZERO, surface + height, 0.1);
+        assert!((over(0.0) - share * 10.0).abs() < 1e-3);
+        assert!((over(-40.0) - over(0.0) - share * 40.0).abs() < 1e-3);
+        assert!(over(100.0) < 1e-2);
     }
 
     /// A low sun from the east crosses more of the mist than a high one, and the

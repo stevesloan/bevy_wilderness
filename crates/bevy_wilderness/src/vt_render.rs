@@ -123,6 +123,7 @@ fn init_vt_pipeline(
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
+                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
     );
@@ -395,9 +396,11 @@ fn composite_vt(
             )),
         );
         if let Some(light) = request.light {
-            let (Some(sun_shadow), Some(baked_atlas)) =
-                (images.get(sources.sun_shadow), images.get(sources.baked_atlas))
-            else {
+            let (Some(sun_shadow), Some(baked_atlas), Some(mist_pool)) = (
+                images.get(sources.sun_shadow),
+                images.get(sources.baked_atlas),
+                images.get(sources.mist_pool),
+            ) else {
                 return false;
             };
             let mut light = UniformBuffer::from(light);
@@ -413,6 +416,7 @@ fn composite_vt(
                     &sun_shadow.texture_view,
                     &baked_atlas.texture_view,
                     &pipeline.light_sampler,
+                    &mist_pool.texture_view,
                 )),
             );
             light_groups.insert(request.clipmap, light_group);
@@ -568,6 +572,7 @@ mod tests {
                 vt_normal: AssetId::default(),
                 sun_shadow: AssetId::default(),
                 baked_atlas: AssetId::default(),
+                mist_pool: AssetId::default(),
             },
             terrain: default(),
             params: default(),
