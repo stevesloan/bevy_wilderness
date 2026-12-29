@@ -273,10 +273,13 @@ fn pooled_mist(
 
 // `pooled_mist`'s two ends, each a `pool_reading`. Every number is close to straight
 // across a triangle, where the depth they give turns sharply at the mist's surface:
-// worked out at the corners, and `pool_ray_depth` per pixel, the mist keeps its edge.
+// worked out at the corners, and `pool_ray_through` per pixel, the mist keeps its edge.
 struct PoolRay {
-    first: vec2<f32>,
-    last: vec2<f32>,
+    // The ray's height over the mist's surface halfway through what the reading speaks
+    // for, and how much further up it is at the end of that, both times the falloff.
+    middle: vec2<f32>,
+    climb: vec2<f32>,
+    // The optical depth, in green, of what it would cross there wholly under the surface.
     submerged: vec2<f32>,
     lit: vec2<f32>,
 }
@@ -305,23 +308,40 @@ fn pool_ray(
     let a = pool_reading(fog, near, start.y, dir.y, 0.0, half);
     let b = pool_reading(fog, far, end.y, dir.y, half, 0.0);
     let sun = pool_seen_sun(fog, pool, pool_sampler, far, end, dir, half);
+    let first = vec2<f32>(a.x, b.x);
+    let last = vec2<f32>(a.y, b.y);
     return PoolRay(
-        vec2<f32>(a.x, b.x),
-        vec2<f32>(a.y, b.y),
-        vec2<f32>(a.z, b.z),
+        0.5 * fog.falloff * (first + last),
+        0.5 * fog.falloff * (last - first),
+        vec2<f32>(a.z, b.z) * fog.extinction.y,
         vec2<f32>(near.z, sun),
     );
 }
 
-// The optical depth of a `PoolRay`'s mist.
-fn pool_ray_depth(ray: PoolRay, falloff: f32) -> f32 {
-    return dot(ray.submerged, pool_share(ray.first, ray.last, falloff));
+// The optical depth, in green, of each of a `PoolRay`'s readings: `pool_share`, in
+// heights already times the falloff.
+fn pool_ray_depths(middle: vec2<f32>, climb: vec2<f32>, submerged: vec2<f32>) -> vec2<f32> {
+    // Level with the surface the integral's two ends would cancel. A little apart, they
+    // give the density there.
+    let half = max(abs(climb), vec2<f32>(0.05));
+    return submerged * (pool_ray_below(middle + half) - pool_ray_below(middle - half)) / (2.0 * half);
+}
+
+// `pool_below`, but for a constant that a difference of two loses.
+fn pool_ray_below(over: vec2<f32>) -> vec2<f32> {
+    return min(over, vec2<f32>(0.0)) - exp(-max(over, vec2<f32>(0.0)));
+}
+
+// How much of what's behind a `PoolRay`'s mist gets through it: alike in every channel,
+// droplets being far larger than any wavelength.
+fn pool_ray_through(middle: vec2<f32>, climb: vec2<f32>, submerged: vec2<f32>) -> f32 {
+    let depths = pool_ray_depths(middle, climb, submerged);
+    return exp(-(depths.x + depths.y));
 }
 
 // The sun on a `PoolRay`'s mist, as `pooled_mist`'s.
-fn pool_ray_lit(ray: PoolRay, fog: HeightFog) -> f32 {
-    let depths = ray.submerged * pool_share(ray.first, ray.last, fog.falloff) * fog.extinction.y;
-    let through = exp(-depths);
+fn pool_ray_lit(ray: PoolRay) -> f32 {
+    let through = exp(-pool_ray_depths(ray.middle, ray.climb, ray.submerged));
     let light = vec2<f32>(1.0 - through.x, through.x * (1.0 - through.y));
     return (dot(ray.lit, light) + 1e-4 * ray.lit.y) / (light.x + light.y + 1e-4);
 }

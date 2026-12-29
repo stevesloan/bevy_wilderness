@@ -35,8 +35,8 @@ import bevy_wilderness::fog_functions::{
 };
 @if(WILDERNESS_VERTEX_FOG)
 import bevy_wilderness::fog_functions::{
-    fog_veil, height_fog_layers, height_fog_on, EVEN_SHARE, forward_glow, haze_light, PoolRay, pool_ray, pool_ray_depth,
-    pool_ray_lit, veil_of,
+    fog_veil, height_fog_layers, height_fog_on, EVEN_SHARE, forward_glow, haze_light, pool_ray, pool_ray_lit,
+    pool_ray_through,
 };
 // The Simple path's own: it skips `main_pass_post_lighting_processing`.
 @if(TONEMAP_IN_SHADER) import bevy_core_pipeline::tonemapping::tone_mapping;
@@ -458,15 +458,18 @@ struct TerrainVertex {
     @location(1) fog_transmittance: vec3<f32>,
     @if(!WILDERNESS_POOLED_MIST)
     @location(2) fog_light: vec3<f32>,
-    // A `PoolRay`'s `first` and `last`.
+    // A `PoolRay`'s `middle` and `climb`.
     @if(WILDERNESS_POOLED_MIST)
     @location(1) pool: vec4<f32>,
-    // Its `submerged`, then the haze's two layers.
+    // What gets through the haze, then the first of the ray's `submerged`.
     @if(WILDERNESS_POOLED_MIST)
-    @location(2) depths: vec4<f32>,
-    // The haze's light, then the sun's in the mist past what `fog.color` has of it.
+    @location(2) haze: vec4<f32>,
+    // What the mist adds for all it stops, then the second.
     @if(WILDERNESS_POOLED_MIST)
-    @location(3) lights: vec4<f32>,
+    @location(3) mist_light: vec4<f32>,
+    // What the haze adds, once with no mist and once more for what gets through it.
+    @if(WILDERNESS_POOLED_MIST)
+    @location(4) haze_light: vec3<f32>,
 }
 @if(!WILDERNESS_VERTEX_FOG)
 alias TerrainVertex = VertexOutput;
@@ -582,12 +585,18 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> TerrainVertex {
         @if(WILDERNESS_POOLED_MIST) {
             let mist = pool_ray(here, mist_pool, vt_sampler, view.world_position, out.world_position.xyz);
             let cos_sun = dot(normalize(out.world_position.xyz - view.world_position), here.sun_direction);
-            out.pool = vec4<f32>(mist.first, mist.last);
-            // As more haze, which has the sky's colour by the end.
-            let fade = -log(max(1.0 - edge.y, 1e-3));
-            out.depths = vec4<f32>(mist.submerged, layers.y, layers.z + fade);
-            let sun = pool_ray_lit(mist, here) * (EVEN_SHARE + forward_glow(cos_sun, here.sun_forward)) - EVEN_SHARE;
-            out.lights = vec4<f32>(haze_light(here, cos_sun, 1.0), sun);
+            // Past the edge as through more haze, which has the sky's colour by the end.
+            let haze = exp(-layers.y * here.molecule_extinction - vec3<f32>(layers.z)) * (1.0 - edge.y);
+            let sun = pool_ray_lit(mist) * (EVEN_SHARE + forward_glow(cos_sun, here.sun_forward)) - EVEN_SHARE;
+            let droplets = max(here.color + here.sun_color * sun, vec3<f32>(0.0));
+            // `veil_of` lends each its light by its share of the depth, which would have a
+            // pixel divide by it. Half of each before the other and half behind it comes
+            // to the same but for the third power of the depths.
+            let half = 0.5 * view.exposure;
+            out.pool = vec4<f32>(mist.middle, mist.climb);
+            out.haze = vec4<f32>(haze, mist.submerged.x);
+            out.mist_light = vec4<f32>(droplets * (1.0 + haze) * half, mist.submerged.y);
+            out.haze_light = haze_light(here, cos_sun, 1.0) * (1.0 - haze) * half;
         }
         @if(!WILDERNESS_POOLED_MIST)
         out.fog_transmittance = vec3<f32>(1.0);
@@ -1593,16 +1602,11 @@ fn fragment(in: TerrainVertex) -> FragmentOutput {
     @if(WILDERNESS_POOLED_MIST) {
         // At a triangle's edge a pixel can lie outside it, and what runs to 0
         // there run past.
-        let depths = max(in.depths, vec4<f32>(0.0));
-        let mist = pool_ray_depth(PoolRay(in.pool.xy, in.pool.zw, depths.xy, vec2<f32>(1.0)), fog.falloff);
-        let veil = veil_of(
-            mist * fog.extinction,
-            depths.z * fog.molecule_extinction + vec3<f32>(depths.w),
-            max(fog.color + fog.sun_color * in.lights.w, vec3<f32>(0.0)),
-            in.lights.rgb,
-            view.exposure,
+        let submerged = max(vec2<f32>(in.haze.w, in.mist_light.w), vec2<f32>(0.0));
+        let through = pool_ray_through(in.pool.xy, in.pool.zw, submerged);
+        return simple_output(
+            lit * in.haze.rgb * through + in.mist_light.rgb * (1.0 - through) + in.haze_light * (1.0 + through),
         );
-        return simple_output(lit * veil.transmittance + veil.light);
     }
     @if(!WILDERNESS_POOLED_MIST)
     return simple_output(lit * in.fog_transmittance + in.fog_light);
