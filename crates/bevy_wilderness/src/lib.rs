@@ -129,7 +129,7 @@ impl Plugin for ClipmapPlugin {
                         .after(eye_sun::update_eye_sunlight)
                         .after(mist_sun::update_mist_sunlight),
                     eye_sun::update_eye_sunlight,
-                    mist_sun::update_mist_sunlight.after(mist_pool::update_mist_pool),
+                    mist_sun::update_mist_sunlight,
                     quality::apply_terrain_debug_view,
                     quality::apply_terrain_shading,
                     warn_unbaked_terrain,

@@ -180,7 +180,6 @@ impl Plugin for FogShadowPlugin {
 struct Fill {
     volume: AssetId<Image>,
     field: AssetId<Image>,
-    pool: AssetId<Image>,
     shadow: SunShadowParams,
     fog: HeightFogParams,
     center: Vec3,
@@ -206,8 +205,8 @@ fn extract_wanted(
     mut wanted: ResMut<Wanted>,
     volume: Extract<Res<FogShadowVolume>>,
     fog: Extract<Res<TerrainFog>>,
-    // Only the first clipmap's field: a material binds one volume.
     pool: Extract<Res<crate::MistPoolMap>>,
+    // Only the first clipmap's field: a material binds one volume.
     fields: Extract<Query<&TerrainSunShadow>>,
     viewers: Extract<Query<&GlobalTransform, With<FogShadowViewer>>>,
     cameras: Extract<Query<(&GlobalTransform, &Camera), With<Camera3d>>>,
@@ -226,7 +225,6 @@ fn extract_wanted(
         (foggy && field.params.valid >= 0.5 && volume.size == size.extent()).then_some(Fill {
             volume: volume.image.id(),
             field: field.field.id(),
-            pool: pool.image.id(),
             shadow: field.params,
             fog: HeightFogParams::pooled(&fog.0, pool.surface()),
             center: center?.translation(),
@@ -267,7 +265,6 @@ fn init_pipeline(
                 uniform_buffer::<BakeUniform>(true),
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
-                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
     );
@@ -340,11 +337,10 @@ fn fill_volume(
     {
         return;
     }
-    let (Some(pipeline), Some(volume), Some(field), Some(pool)) = (
+    let (Some(pipeline), Some(volume), Some(field)) = (
         pipeline,
         images.get(fill.volume),
         images.get(fill.field),
-        images.get(fill.pool),
     ) else {
         return;
     };
@@ -410,7 +406,6 @@ fn fill_volume(
             slice_binding,
             &field.texture_view,
             &field.sampler,
-            &pool.texture_view,
         )),
     );
     let carried_layout = pipeline_cache.get_bind_group_layout(&pipeline.carried_layout);

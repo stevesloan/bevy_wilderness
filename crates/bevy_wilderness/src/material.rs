@@ -285,7 +285,7 @@ impl GridMaterial {
     /// Whether the fog is worked out per vertex: on the Simple path, where the
     /// fog changes smoothly across a triangle. A shadow volume's shafts are finer
     /// than the far triangles, and a pooled mist's sight line is carried across
-    /// one as three points (`PoolRay` in `fog_functions.wesl`).
+    /// one as two readings (`PoolRay` in `fog_functions.wesl`).
     fn fogs_by_vertex(&self) -> bool {
         let wireframe_or_clay = self.flags & (1 | 1 << 4) != 0;
         let flat = self.dev.debug_view == 3;
@@ -293,7 +293,7 @@ impl GridMaterial {
             && !wireframe_or_clay
             && !flat
             && !self.fog.is_shadowed()
-            && self.fog.pool_steps().is_none_or(|steps| steps <= 3)
+            && self.fog.pool_steps().is_none_or(|steps| steps <= 2)
     }
 
     /// `flags` bit1: `heightmap` is a point-sampled mip chain and every ring

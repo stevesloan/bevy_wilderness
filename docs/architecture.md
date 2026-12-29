@@ -520,18 +520,29 @@ shader works it out (`WILDERNESS_VERTEX_FOG`) and the pixel only applies it, whi
 a ring's triangles are small enough for. Not with a fog shadow volume. A pooled
 mist turns sharply where the ground rises through its surface, and its depth
 carried across a triangle comes out in spikes; the vertex shader hands over the
-sight line's heights over the pool instead (`PoolRay`, three points, so not with
-`pool_steps` over 3) and the pixel works out the depth. The varyings must not be
+sight line's heights over the pool instead (`PoolRay`, two readings, so not with
+`pool_steps` over 2) and the pixel works out the depth. The varyings must not be
 `centroid`: under MSAA on a Quest 3 that cost about 2 ms, more than the fog. Your
 own materials use the fog through `InlineFog`. Set `HeightFog.max_distance` = camera `far`.
 
-**Pooled mist.** With `HeightFog::pool`, `mist_pool.rs` smooths the clipmap's
-heightmap on the CPU into a 256² map (Rg16Float: the surface's height, the
-mist's share, fading to 0 at the edge) when the heightmap or the pool changes,
-and `HeightFogParams::pooled` points the uniform at it. `fog_layers` reads it at
-`pool_steps` points along the sight line and takes the surface as straight
-between them; the volume's fill carries the pool's depth from slice to slice,
-and `MistSunlight` weighs its columns by it.
+**Pooled mist.** With `HeightFog::pool`, `mist_pool.rs` works out where cold air
+settles: it gathers over the ground, runs downhill and slows where that levels out,
+solved coarse to fine on the clipmap's heightmap, within a coarser solution over its
+surround (`Country`), so a valley that crosses the heightmap's edge keeps its mist.
+The outer edge is open and lets the air run out; as a wall it dams every valley that
+leaves. It runs in an `AsyncComputeTaskPool` task (`MistPoolMap::is_pending`) when the
+heightmap, the surround or the pool changes, and the sunlight alone again when the
+sun moves.
+
+The map is Rgba16Float: the surface's height, the mist's share, the sun on it and how
+wide its pool is. It is 384² with a surround, the heightmap in the middle two thirds
+and up to 4 times its extent folded into the rest (`pool_uv`, `pool_reach`), and 256²
+without. `HeightFogParams::pooled` points the uniform at it. `fog_layers` reads it at
+`pool_steps` points along the sight line, and each reading speaks for its own pool
+only, as far as that is wide: what's drawn straight between readings kilometres apart
+is mist in the open air. The sun at the far end is read where the mist seen there
+lies, not on the floor behind it. The fog shadow volume and `MistSunlight` leave
+pooled mist to its map.
 
 **Heightmaps.** R16Unorm KTX2 is the master format. 16-bit PNGs decode as
 `R16Uint`; `retag_png_heightmaps` relabels them `R16Unorm` in place (identical

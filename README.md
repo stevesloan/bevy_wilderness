@@ -135,13 +135,16 @@ works it out per vertex instead, but for a shadow volume. Set the
   exposure applies to the fog like any other light.
 
 **Mist in the gullies.** One mist level for the whole world drowns whatever lies
-under it. With `HeightFog::pool` set to a `MistPool`, the mist is measured from the
-ground instead: the heightmap smoothed until dips of `gully_size` are gone, raised
-or lowered by `level`, is the surface it pools to, even under it and thinning by
-`falloff` above. The map (`MistPoolMap`) is made on the CPU from the clipmap's
-heightmap, so it needs the heightmap's data kept there; there's no mist past the
-heightmap. A sight line reads it at `pool_steps` points, a texture fetch each per
-fogged pixel; 3 is the least, and `Simple` terrain reads those per vertex.
+under it. With `HeightFog::pool` set to a `MistPool`, the mist lies where cold air
+would run to and settle on a still night: about `depth` metres deep along the main
+valleys, less in the gullies that feed them, none on the slopes, thinning by
+`falloff` above. The map (`MistPoolMap`) is made on the CPU, off the main thread,
+from the clipmap's heightmap, so it needs the heightmap's data kept there, and
+carries on into a `ClipmapSurround`. It holds the sun on the mist too, so a shaded
+bank lies blue beside a sunlit one whatever `HeightFog::shadow` is. A sight line
+reads it at `pool_steps` points, a texture fetch each per fogged pixel, and once more
+where it ends in the mist; 2 is the least, and `Simple` terrain reads those per
+vertex.
 
 **The terrain's shadow in the fog.** With `HeightFog::shadow` set to a
 `FogShadowSize`, the sun shadow field is marched once a frame into a world-aligned

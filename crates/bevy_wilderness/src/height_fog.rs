@@ -205,9 +205,10 @@ pub struct HeightFog {
     /// [`MistPoolMap`](crate::MistPoolMap) get none.
     pub pool: Option<crate::MistPool>,
     /// Points along a sight line the pool is read at, its two ends and evenly
-    /// between: a texture fetch each, per fogged pixel. The pool's surface is
-    /// taken as straight from one to the next, so two can't tell a valley
-    /// between the eye and a hillside from level ground: at least 3.
+    /// between: a texture fetch each, per fogged pixel, and one more for the sun
+    /// where the far end is in the mist. Each speaks for the pool it's in. Two find
+    /// nearly all of the mist; more, what a sight line only brushes on its way. At
+    /// least 2.
     pub pool_steps: u32,
 }
 
@@ -238,11 +239,13 @@ impl HeightFog {
     /// mist alike from every side, so that would shift the fog's colour in
     /// every direction as the viewer steps into shade, while the glow changes
     /// only toward the sun. Nor does the haze past the viewer's shade, which is
-    /// most of it but in thick air.
+    /// most of it but in thick air. Pooled mist keeps all of its sun, which its
+    /// map shades place by place.
     pub fn seen_from(&self, eye: crate::EyeSunlight, mist: f32) -> Self {
         let sun = self.sun_color.to_linear().to_vec3();
+        let (mist, seen) = if self.pool.is_some() { (1.0, 1.0) } else { (mist, eye.share) };
         let color = (self.color.to_linear().to_vec3() - (1.0 - mist) * sun * EVEN_SHARE).max(Vec3::ZERO);
-        let glow = sun * eye.share;
+        let glow = sun * seen;
         let haze = self.molecule_density * self.molecule_extinction + Vec3::splat(self.aerosol_density);
         let past_shade = (-haze * eye.shade).exp();
         Self {
@@ -311,6 +314,7 @@ pub struct HeightFogParams {
     haze_glow_width: Vec3,
     pool_inv_size: Vec2,
     pool_steps: u32,
+    pool_reach: f32,
 }
 
 impl HeightFogParams {
@@ -320,7 +324,10 @@ impl HeightFogParams {
         let mut params = Self::from(fog);
         if fog.pool.is_some() {
             match pool {
-                Some(pool) => params.pool_inv_size = pool.inv_size(),
+                Some(pool) => {
+                    params.pool_inv_size = pool.inv_size();
+                    params.pool_reach = pool.reach();
+                }
                 None => params.density = 0.0,
             }
         }
@@ -370,6 +377,7 @@ impl HeightFogParams {
             haze_glow_width: Vec3::ZERO,
             pool_inv_size: Vec2::ZERO,
             pool_steps: 0,
+            pool_reach: 1.0,
         }
     }
 }
@@ -400,7 +408,8 @@ impl From<&HeightFog> for HeightFogParams {
             // Below 1, where the glow's peak would be infinite.
             haze_glow_width: fog.haze_glow_width.clamp(Vec3::ZERO, Vec3::splat(0.99)),
             pool_inv_size: Vec2::ZERO,
-            pool_steps: fog.pool_steps.clamp(1, 16),
+            pool_steps: fog.pool_steps.clamp(2, 16),
+            pool_reach: 1.0,
         }
     }
 }

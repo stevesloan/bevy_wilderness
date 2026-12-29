@@ -378,6 +378,8 @@ pub(crate) struct ClipmapSurround {
     pub(crate) params: crate::material::SurroundParams,
     /// Side of the origin-centred square that holds every layer, metres.
     pub(crate) world_size: f32,
+    /// Its ground on the CPU, coarsely, for the mist to settle on.
+    pub(crate) country: Option<std::sync::Arc<crate::mist_pool::Country>>,
     /// The layers' images can't make arrays; the terrain stays finite.
     failed: bool,
 }
@@ -645,6 +647,33 @@ pub fn join_surround_heights(
     }
 }
 
+/// The ground of a surround whose heights have been through `join_surround_heights`.
+fn country(
+    data: &[u8],
+    size: UVec2,
+    surround: &TerrainSurround,
+    clipmap: &Clipmap,
+    images: &Assets<Image>,
+) -> Option<crate::mist_pool::Country> {
+    let layers = &surround.layers[..surround.layers.len().min(MAX_SURROUND_LAYERS)];
+    let slice = (size.x * size.y * 2) as usize;
+    let half = |layer: &SurroundLayer| 0.5 * layer.texel_size * size.min_element() as f32;
+    let height = |at: Vec2| {
+        let k = layers
+            .iter()
+            .position(|layer| (at - layer.center).abs().max_element() < half(layer))
+            .unwrap_or(layers.len() - 1);
+        let pos = (at - layers[k].center) / layers[k].texel_size + 0.5 * size.as_vec2();
+        surround.min + bilinear_r16(&data[k * slice..][..slice], size, pos) * (surround.max - surround.min)
+    };
+    let tile = images.get(&clipmap.heightmap)?.size().as_vec2() * clipmap.texel_size * 0.5;
+    let edge = layers
+        .iter()
+        .map(|layer| half(layer) - layer.center.abs().max_element())
+        .fold(0.0, f32::max);
+    crate::mist_pool::Country::new(tile, edge, height)
+}
+
 /// Builds each clipmap's surround arrays once its layers' images have loaded,
 /// and points the materials at them.
 pub(crate) fn assemble_surround(
@@ -708,6 +737,7 @@ pub(crate) fn assemble_surround(
         }
         if let Some(data) = height_array.data.as_mut() {
             join_surround_heights(data, size, surround, tile);
+            bound.country = country(data, size, surround, clipmap, &images).map(std::sync::Arc::new);
         }
         let handles: Vec<Handle<Image>> = wanted.map(|handle| (*handle).clone()).collect();
         bound.heights = images.add(height_array);
@@ -925,6 +955,7 @@ pub(crate) fn init_clipmaps(
             has_masks: false,
             params: default(),
             world_size: 0.0,
+            country: None,
             failed: false,
         };
         // Quality bits packed into `flags` alongside the per-material wireframe bit

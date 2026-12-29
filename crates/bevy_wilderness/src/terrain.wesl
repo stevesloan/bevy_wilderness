@@ -30,10 +30,11 @@ import bevy_pbr::light_probe::environment_map;
 
 // Shared with every other material that fogs itself.
 @if(WILDERNESS_SHADE)
-import bevy_wilderness::fog_functions::{HeightFog, apply_fog_layers, fog_layers, fog_sunlit_share, mist_light};
+import bevy_wilderness::fog_functions::{HeightFog, apply_fog_layers, fog_layers, fog_sunlit_share, mist_light, mist_sunlit};
 @if(WILDERNESS_VERTEX_FOG)
 import bevy_wilderness::fog_functions::{
-    fog_veil, height_fog_layers, height_fog_on, forward_glow, haze_light, PoolRay, pool_ray, pool_ray_depth, veil_of,
+    fog_veil, height_fog_layers, height_fog_on, EVEN_SHARE, forward_glow, haze_light, PoolRay, pool_ray, pool_ray_depth,
+    pool_ray_lit, veil_of,
 };
 // The Simple path's own: it skips `main_pass_post_lighting_processing`.
 @if(TONEMAP_IN_SHADER) import bevy_core_pipeline::tonemapping::tone_mapping;
@@ -186,6 +187,7 @@ fn fog_copy() -> HeightFog {
         fog.haze_glow_width,
         fog.pool_inv_size,
         fog.pool_steps,
+        fog.pool_reach,
     );
 }
 
@@ -251,12 +253,12 @@ fn fog_at_edge(share: f32, world: vec3<f32>) -> HeightFog {
 }
 
 // What shows past the ground's end, the way of `world`, exposed: the sky, behind
-// the `mist` this side of it, its optical depth.
+// the mist this side of it, `fog_layers`'s.
 @if(WILDERNESS_SHADE)
-fn past_edge(world: vec3<f32>, mist: f32) -> vec3<f32> {
+fn past_edge(world: vec3<f32>, layers: vec4<f32>) -> vec3<f32> {
     let dir = normalize(world - view.world_position);
-    let light = mist_light(fog_copy(), dot(dir, fog.sun_direction), 1.0);
-    return mix(light, sky_at_edge(dir), exp(-mist * fog.extinction)) * view.exposure;
+    let light = mist_light(fog_copy(), dot(dir, fog.sun_direction), mist_sunlit(fog_copy(), layers, 1.0));
+    return mix(light, sky_at_edge(dir), exp(-layers.x * fog.extinction)) * view.exposure;
 }
 
 @if(WILDERNESS_SHADE)
@@ -454,13 +456,13 @@ struct TerrainVertex {
     @location(1) fog_transmittance: vec3<f32>,
     @if(!WILDERNESS_POOLED_MIST)
     @location(2) fog_light: vec3<f32>,
-    // A `PoolRay`'s `over` and `spacing`.
+    // A `PoolRay`'s `first` and `last`.
     @if(WILDERNESS_POOLED_MIST)
     @location(1) pool: vec4<f32>,
-    // Its `density`, then the haze's two layers.
+    // Its `submerged`, then the haze's two layers.
     @if(WILDERNESS_POOLED_MIST)
     @location(2) depths: vec4<f32>,
-    // The haze's light, then the mist's glow toward the sun.
+    // The haze's light, then the sun's in the mist past what `fog.color` has of it.
     @if(WILDERNESS_POOLED_MIST)
     @location(3) lights: vec4<f32>,
 }
@@ -578,21 +580,22 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> TerrainVertex {
         @if(WILDERNESS_POOLED_MIST) {
             let mist = pool_ray(here, mist_pool, vt_sampler, view.world_position, out.world_position.xyz);
             let cos_sun = dot(normalize(out.world_position.xyz - view.world_position), here.sun_direction);
-            out.pool = vec4<f32>(mist.over, mist.spacing);
+            out.pool = vec4<f32>(mist.first, mist.last);
             // As more haze, which has the sky's colour by the end.
             let fade = -log(max(1.0 - edge.y, 1e-3));
-            out.depths = vec4<f32>(mist.density, layers.y, layers.z + fade);
-            out.lights = vec4<f32>(haze_light(here, cos_sun, 1.0), forward_glow(cos_sun, here.sun_forward));
+            out.depths = vec4<f32>(mist.submerged, layers.y, layers.z + fade);
+            let sun = pool_ray_lit(mist, here) * (EVEN_SHARE + forward_glow(cos_sun, here.sun_forward)) - EVEN_SHARE;
+            out.lights = vec4<f32>(haze_light(here, cos_sun, 1.0), sun);
         }
         @if(!WILDERNESS_POOLED_MIST)
         out.fog_transmittance = vec3<f32>(1.0);
         @if(!WILDERNESS_POOLED_MIST)
         if height_fog_on(here) {
-            let veil = fog_veil(here, layers, view.world_position, out.world_position.xyz, view.exposure, 1.0);
+            let veil = fog_veil(here, vec4<f32>(layers, 1.0), view.world_position, out.world_position.xyz, view.exposure, 1.0);
             out.fog_transmittance = veil.transmittance * (1.0 - edge.y);
             out.fog_light = veil.light;
             if edge.y > 0.0 {
-                out.fog_light = mix(veil.light, past_edge(out.world_position.xyz, layers.x), edge.y);
+                out.fog_light = mix(veil.light, past_edge(out.world_position.xyz, vec4<f32>(layers, 1.0)), edge.y);
             }
         }
     }
@@ -783,11 +786,11 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
         let edge = edge_shares(in.world_position.xyz);
         let fog_now = fog_at_edge(edge.x, in.world_position.xyz);
         let layers = fog_layers(fog_now, mist_pool, vt_sampler, view.world_position, in.world_position.xyz);
-        var sunlit = fog_sunlit_share(fog_now, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, layers);
+        var sunlit = fog_sunlit_share(fog_now, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, layers.xyz);
         sunlit = mix(sunlit, 1.0, edge.x);
         color = apply_fog_layers(fog_now, layers, color, view.world_position, in.world_position.xyz, view.exposure, sunlit);
         if edge.y > 0.0 {
-            color = mix(color, past_edge(in.world_position.xyz, layers.x), edge.y);
+            color = mix(color, past_edge(in.world_position.xyz, layers), edge.y);
         }
     }
     return vec4<f32>(color, base_color.a);
@@ -1577,11 +1580,11 @@ fn fragment(in: TerrainVertex) -> FragmentOutput {
         // At a triangle's edge a pixel can lie outside it, and what runs to 0
         // there run past.
         let depths = max(in.depths, vec4<f32>(0.0));
-        let mist = pool_ray_depth(PoolRay(in.pool.xyz, depths.xy, max(in.pool.w, 0.0)), fog.falloff);
+        let mist = pool_ray_depth(PoolRay(in.pool.xy, in.pool.zw, depths.xy, vec2<f32>(1.0)), fog.falloff);
         let veil = veil_of(
             mist * fog.extinction,
             depths.z * fog.molecule_extinction + vec3<f32>(depths.w),
-            fog.color + fog.sun_color * in.lights.w,
+            max(fog.color + fog.sun_color * in.lights.w, vec3<f32>(0.0)),
             in.lights.rgb,
             view.exposure,
         );
@@ -1672,11 +1675,11 @@ fn fragment(
             let simple_edge = edge_shares(in.world_position.xyz);
             let simple_fog = fog_at_edge(simple_edge.x, in.world_position.xyz);
             let simple_layers = fog_layers(simple_fog, mist_pool, vt_sampler, view.world_position, in.world_position.xyz);
-            var simple_sunlit = fog_sunlit_share(simple_fog, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, simple_layers);
+            var simple_sunlit = fog_sunlit_share(simple_fog, fog_shadow_volume, vt_sampler, sun_shadow_copy(), view.world_position, in.world_position.xyz, simple_layers.xyz);
             simple_sunlit = mix(simple_sunlit, 1.0, simple_edge.x);
             simple_color = apply_fog_layers(simple_fog, simple_layers, simple_color, view.world_position, in.world_position.xyz, view.exposure, simple_sunlit);
             if simple_edge.y > 0.0 {
-                simple_color = mix(simple_color, past_edge(in.world_position.xyz, simple_layers.x), simple_edge.y);
+                simple_color = mix(simple_color, past_edge(in.world_position.xyz, simple_layers), simple_edge.y);
             }
         }
         return simple_output(simple_color);
