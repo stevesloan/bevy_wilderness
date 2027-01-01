@@ -1134,6 +1134,36 @@ pub(crate) fn init_grids(
     }
 }
 
+/// On a [`Clipmap::target`] that isn't where the camera is: who a long lens
+/// films, say. The rings then blend into each other by how far they are from it;
+/// without this it's by how far they are from the camera, and they'd tear apart.
+/// It costs an update of the terrain's material whenever the target moves.
+#[derive(Component, Clone, Copy, Debug, Default, Reflect)]
+#[reflect(Component)]
+pub struct AwayFromCamera;
+
+/// Tells the vertex shader where the rings are, when the camera isn't there.
+pub(crate) fn sync_rings_at(
+    away: Query<&Transform, With<AwayFromCamera>>,
+    clipmaps: Query<(&Clipmap, &ClipmapMaterials)>,
+    mut materials: ResMut<Assets<ExtendedMaterial<StandardMaterial, GridMaterial>>>,
+) {
+    for (clipmap, mats) in &clipmaps {
+        let target = away.get(clipmap.target).ok();
+        let rings_at = target.map_or(Vec3::ZERO, |target| target.translation.xz().extend(1.0));
+        for handle in [&mats.solid, &mats.wireframe] {
+            // Check before `get_mut`, which alone marks the material modified.
+            if materials
+                .get(handle)
+                .is_some_and(|m| m.extension.dev.rings_at != rings_at)
+                && let Some(mut material) = materials.get_mut(handle)
+            {
+                material.extension.dev.rings_at = rings_at;
+            }
+        }
+    }
+}
+
 /// Per-frame: snap each LOD grid (and its trim) to the target's toroidal grid.
 /// The RVT samples by world position, so nothing per-material updates here.
 pub(crate) fn update_grids(

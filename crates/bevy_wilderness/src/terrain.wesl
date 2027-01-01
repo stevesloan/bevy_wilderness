@@ -125,6 +125,9 @@ struct DevParams {
     edge: EdgeLight,
     vt: VtParams,
     surround: Surround,
+    // Where the rings are centred (xz) when z is 1: on an `AwayFromCamera` target.
+    // Otherwise they're centred on the camera.
+    rings_at: vec3<f32>,
 }
 // Matches `EdgeLight` in `height_fog.rs`. Index it in place: by value, it's
 // 6 KB on the stack.
@@ -411,8 +414,8 @@ fn ring_height_at(xz: vec2<f32>, lod: i32) -> f32 {
 // vertex blends toward the height the *coarser* ring renders at that spot, so
 // at the seam the two match exactly and resolution changes continuously
 // (Losasso & Hoppe, GPU Gems 2 clipmaps; CDLOD morphing). The band is placed
-// by distance from the camera, assumed to be the clipmap target (a third-
-// person target far from the camera would morph in the wrong place). In
+// by distance from the camera, which is the clipmap target, or from a target
+// that's `AwayFromCamera`: measured from anywhere else, the rings tear apart. In
 // stereo each eye's position differs by ~3 cm, so the eyes' morphs differ by
 // well under a millimetre; measuring from the head (the target) would make
 // them identical — see the roadmap's VR rendering path.
@@ -500,8 +503,9 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> TerrainVertex {
     // camera by up to a snap step (≤ 2 cells): finish morphing before it.
     let morph_end = ring - 4.0 * level_cell;
     let morph_start = morph_end - MORPH_BAND * ring;
-    let to_camera = abs(out.world_position.xz - view.world_position.xz);
-    let morph = saturate((max(to_camera.x, to_camera.y) - morph_start) / (morph_end - morph_start));
+    let center = select(view.world_position.xz, dev.rings_at.xy, dev.rings_at.z > 0.5);
+    let to_center = abs(out.world_position.xz - center);
+    let morph = saturate((max(to_center.x, to_center.y) - morph_start) / (morph_end - morph_start));
     if morph > 0.0 {
         world_y = mix(world_y, coarse_height_at(out.world_position.xz, level_cell, world_y, lod), morph);
     }

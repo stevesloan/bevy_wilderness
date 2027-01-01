@@ -24,7 +24,7 @@ mod vt_render;
 
 pub use baked_light::{BakedLightRegion, MAX_BAKED_LIGHT_REGIONS, TerrainBakedLight};
 pub use clipmap::{
-    CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, SurroundLayer, TerrainLayer, TerrainMasks, TerrainSurround, TileHeights, MAX_SURROUND_LAYERS, join_surround_heights,
+    AwayFromCamera, CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, SurroundLayer, TerrainLayer, TerrainMasks, TerrainSurround, TileHeights, MAX_SURROUND_LAYERS, join_surround_heights,
 };
 #[cfg(feature = "editing")]
 pub use clipmap::{ClipmapStamp, RebakeRequested, ReplaceSurroundSun};
@@ -111,6 +111,7 @@ impl Plugin for ClipmapPlugin {
                 Update,
                 (
                     update_grids,
+                    clipmap::sync_rings_at,
                     clipmap::assemble_surround.before(init_rvt).before(vt::update_vt),
                     height_mips::sync_height_source,
                     clipmap::sync_holes,

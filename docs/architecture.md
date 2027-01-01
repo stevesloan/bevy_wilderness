@@ -182,7 +182,9 @@ camera) every vertex blends toward the height the coarser ring renders there:
 the same height on shared vertices, the average of a coarse edge's ends, or
 the coarse quad's (+x, +z) diagonal at its centre (`coarse_height_at`). At the
 seam the two rings match exactly. The band finishes 4 cells inside the ring
-edge to cover snap lag, and assumes the camera is the clipmap target.
+edge to cover snap lag. The camera must be the clipmap target, or the target
+carry `AwayFromCamera`, which measures the band from it instead
+(`DevParams::rings_at`); otherwise the rings tear apart at their seams.
 `DevParams::ring_half_cells` carries `Clipmap::half_width` to the shader.
 
 **Far peaks.** With the height mips on, a ring reads every 2ⁿth heightmap texel,

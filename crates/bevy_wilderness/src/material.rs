@@ -90,6 +90,9 @@ pub(crate) struct DevParams {
     /// The clipmap's [`TerrainSurround`](crate::TerrainSurround); read only
     /// under `FLAG_SURROUND`.
     pub(crate) surround: SurroundParams,
+    /// The centre (XZ) of a target that's
+    /// [`AwayFromCamera`](crate::AwayFromCamera), then 1; or nothing.
+    pub(crate) rings_at: Vec3,
 }
 
 /// A clipmap's [`TerrainSurround`](crate::TerrainSurround) as its shaders read
@@ -122,6 +125,7 @@ impl Default for DevParams {
             edge: crate::EdgeLight::default(),
             vt: crate::vt::VtParams::default(),
             surround: SurroundParams::default(),
+            rings_at: Vec3::ZERO,
         }
     }
 }
