@@ -479,6 +479,9 @@ fn vertex(vertex: Vertex, @builtin(vertex_index) idx: u32) -> TerrainVertex {
     var out: TerrainVertex;
     let model = mesh_functions::get_world_from_local(vertex.instance_index);
     out.world_position = model * vec4<f32>(vertex.position, 1.0);
+    // Lighting reads the mesh's flags by it, whether it receives shadows among them.
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX && !WILDERNESS_VERTEX_FOG)
+    out.instance_index = vertex.instance_index;
 
     let texture_size = vec2<f32>(textureDimensions(heightmap_texture));
     let world_size = texel_size * texture_size;
